@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""Core logic for building a flashable BIOS chip image from a dump + vendor file.
+
+Design rules (v0.1):
+- The dump is the base. Output size always equals dump size.
+- Nothing is replaced unless its placement in the dump is established
+  (full image / exact region / block-matched slice).
+- Board-unique data (descriptor, ME, GbE/MAC, identity NVRAM, MSDM/DMI/serial
+  candidates) is restored from the dump after replacement, by default.
+- Every judgment carries its reasons; "unknown" refuses synthesis instead of
+  guessing.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import struct
+import subprocess
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+IFD_SIGNATURE = b"\x5a\xa5\xf0\x0f"
+REGION_NAMES = {
+    0: "Descriptor", 1: "BIOS", 2: "ME/CSME", 3: "GbE", 4: "PDR",
+    5: "DevExp1", 6: "BIOS2", 7: "IE", 8: "EC", 9: "DevExp2",
+    10: "IE2", 11: "10GbE0", 12: "10GbE1", 13: "PTT", 14: "Reserved14",
+    15: "Reserved15",
+}
+# Regions that are board-unique or strap/config bearing: keep by default.
+KEEP_BY_DEFAULT = {"Descriptor", "ME/CSME", "GbE", "PDR", "EC", "PTT"}
+PLACEHOLDERS = [
+    b"To Be Filled By O.E.M.", b"Default string", b"System Serial Number",
+    b"Not Applicable", b"To be filled by O.E.M.", b"0123456789",
+    b"System manufacturer", b"System Product Name",
+]
+KEY_RE = re.compile(rb"(?<![A-Z0-9])[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}(?![A-Z0-9])")
+LABEL_RE = re.compile(
+    rb"(?i)(service\s*tag|serial\s*(?:number|no\.?)?|system\s*serial|"
+    rb"asset\s*tag|uuid|mac\s*address)\W{0,24}([A-Za-z0-9][A-Za-z0-9\-]{5,35})"
+)
+KNOWN_FV_GUIDS = {
+    "8c8ce578-8a3d-4f1c-9935-896185c32dd3": "NVRAM",
+    "fff12b8d-7696-4c8b-a985-2747075b4f50": "VariableStore",
+    "a76d809b-02e1-4fc0-9a2d-9c9a6a0a6a6a": "FV",
+}
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def fmt_size(n: int) -> str:
+    for unit, div in (("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if n >= div and n % div == 0:
+            return f"{n // div} {unit}"
+    return f"{n} B"
+
+
+def mask(text: str) -> str:
+    if len(text) <= 4:
+        return "****"
+    return text[:2] + "*" * (len(text) - 4) + text[-2:]
+
+
+@dataclass
+class Region:
+    index: int
+    name: str
+    base: int
+    size: int
+
+    @property
+    def end(self) -> int:
+        return self.base + self.size
+
+
+@dataclass
+class Fv:
+    offset: int
+    size: int
+    guid: str
+    header_len: int
+
+    @property
+    def end(self) -> int:
+        return self.offset + self.size
+
+
+@dataclass
+class ProtectedRange:
+    kind: str
+    offset: int          # dump coordinates
+    size: int
+    confidence: str      # 高 / 中 / 低
+    preview: str         # masked, never the raw secret
+    enabled: bool = True
+    note: str = ""
+
+
+@dataclass
+class Segment:
+    """One row in the comparison table."""
+    name: str
+    dump_offset: int
+    size: int
+    official_offset: int | None   # None = not present in official file
+    diff_ratio: float | None
+    ff_ratio: float
+    recommendation: str
+    replace: bool
+    protected: bool = False
+    kind: str = "region"          # region | fv | slice
+    note: str = ""
+
+
+@dataclass
+class Analysis:
+    dump_path: str
+    official_path: str
+    dump_size: int
+    official_size: int
+    dump_sha256: str
+    official_sha256: str
+    classification: str
+    confidence: str
+    reasons: list[str] = field(default_factory=list)
+    segments: list[Segment] = field(default_factory=list)
+    protected: list[ProtectedRange] = field(default_factory=list)
+    dump_regions: list[Region] = field(default_factory=list)
+    official_regions: list[Region] = field(default_factory=list)
+    dump_fvs: list[Fv] = field(default_factory=list)
+    official_fvs: list[Fv] = field(default_factory=list)
+    synthesizable: bool = False
+
+
+# ---------------------------------------------------------------- parsing
+
+def parse_ifd(data: bytes) -> list[Region]:
+    """Parse an Intel Flash Descriptor at offset 0. Empty list if absent."""
+    if len(data) < 0x1000 or data[0x10:0x14] != IFD_SIGNATURE:
+        return []
+    flmap0 = struct.unpack_from("<I", data, 0x14)[0]
+    frba = ((flmap0 >> 16) & 0xFF) << 4
+    if frba == 0 or frba + 16 * 4 > 0x1000:
+        frba = 0x40
+    regions: list[Region] = []
+    for i in range(16):
+        flreg = struct.unpack_from("<I", data, frba + i * 4)[0]
+        base = (flreg & 0x7FFF) << 12
+        limit = (((flreg >> 16) & 0x7FFF) << 12) | 0xFFF
+        if base > limit or limit >= len(data) and i > 1 and base >= len(data):
+            continue
+        if base >= len(data):
+            continue
+        size = min(limit + 1, len(data)) - base
+        if size <= 0:
+            continue
+        regions.append(Region(i, REGION_NAMES.get(i, f"Region{i}"), base, size))
+    # Descriptor itself is the first 4 KiB even if FLREG0 looks odd.
+    if not any(r.index == 0 for r in regions):
+        regions.insert(0, Region(0, "Descriptor", 0, 0x1000))
+    return sorted(regions, key=lambda r: r.base)
+
+
+def scan_fvs(data: bytes) -> list[Fv]:
+    fvs: list[Fv] = []
+    pos = 0
+    while True:
+        pos = data.find(b"_FVH", pos)
+        if pos < 0:
+            break
+        start = pos - 40
+        if start >= 0 and start + 56 <= len(data):
+            length = struct.unpack_from("<Q", data, start + 32)[0]
+            header_len = struct.unpack_from("<H", data, start + 48)[0]
+            if 0x38 <= header_len <= 0x1000 and 0 < length <= len(data) - start \
+                    and length % 8 == 0:
+                guid = str(uuid.UUID(bytes_le=data[start + 16:start + 32]))
+                if not any(f.offset == start for f in fvs):
+                    fvs.append(Fv(start, int(length), guid, header_len))
+        pos += 4
+    return sorted(fvs, key=lambda f: f.offset)
+
+
+def diff_ratio(a: bytes, b: bytes) -> float:
+    n = min(len(a), len(b))
+    if n == 0:
+        return 1.0
+    diff = 0
+    step = 1 << 16
+    for i in range(0, n, step):
+        ca, cb = a[i:i + step], b[i:i + step]
+        if ca != cb:
+            diff += sum(x != y for x, y in zip(ca, cb))
+    return diff / n
+
+
+def ff_ratio(data: bytes) -> float:
+    if not data:
+        return 0.0
+    return data.count(0xFF) / len(data)
+
+
+def block_match_delta(dump: bytes, official: bytes, block: int = 0x1000):
+    """Find dominant (dump_offset - official_offset) via exact block hashes.
+
+    Returns (delta, matched_blocks, total_blocks). Only non-trivial blocks
+    (not all-FF / all-00) count, so padding cannot fake a placement.
+    """
+    # Only blocks unique within the dump may vote: a repeated pattern
+    # (padding, filler, duplicated tables) must not fake a placement.
+    seen: dict[bytes, int] = {}
+    duplicated: set[bytes] = set()
+    for off in range(0, len(dump) - block + 1, block):
+        chunk = dump[off:off + block]
+        if chunk.count(0xFF) == block or chunk.count(0) == block:
+            continue
+        digest = hashlib.sha256(chunk).digest()
+        if digest in seen:
+            duplicated.add(digest)
+        else:
+            seen[digest] = off
+    index = {d: o for d, o in seen.items() if d not in duplicated}
+    votes: dict[int, int] = {}
+    total = 0
+    for off in range(0, len(official) - block + 1, block):
+        chunk = official[off:off + block]
+        if chunk.count(0xFF) == block or chunk.count(0) == block:
+            continue
+        total += 1
+        hit = index.get(hashlib.sha256(chunk).digest())
+        if hit is not None:
+            votes[hit - off] = votes.get(hit - off, 0) + 1
+    if not votes:
+        return None, 0, total
+    delta, matched = max(votes.items(), key=lambda kv: kv[1])
+    return delta, matched, total
+
+
+# ------------------------------------------------------- protected data
+
+def find_protected(dump: bytes, official: bytes,
+                   official_delta: int | None,
+                   regions: list[Region],
+                   dump_fvs: list[Fv]) -> list[ProtectedRange]:
+    out: list[ProtectedRange] = []
+
+    def add(kind, off, size, conf, preview, note=""):
+        if off < 0 or size <= 0 or off + size > len(dump):
+            return
+        if any(p.offset == off and p.size == size and p.kind == kind for p in out):
+            return
+        out.append(ProtectedRange(kind, off, size, conf, preview, True, note))
+
+    # GbE MAC (first 6 bytes of the GbE region, plus the usual mirror).
+    for r in regions:
+        if r.name == "GbE" and r.size >= 6:
+            mac = dump[r.base:r.base + 6]
+            if mac not in (b"\xff" * 6, b"\x00" * 6) and not mac[0] & 1:
+                add("GbE MACアドレス", r.base, 6, "高",
+                    ":".join(f"{b:02x}" for b in mac[:3]) + ":**:**:**",
+                    "GbE region全体も既定で保持")
+            if r.size >= 0x1006:
+                mac2 = dump[r.base + 0x1000:r.base + 0x1006]
+                if mac2 == mac and mac not in (b"\xff" * 6, b"\x00" * 6):
+                    add("GbE MACミラー", r.base + 0x1000, 6, "高",
+                        ":".join(f"{b:02x}" for b in mac[:3]) + ":**:**:**")
+
+    # ACPI MSDM table (OA3 Windows key). Never show the key itself.
+    pos = 0
+    while True:
+        pos = dump.find(b"MSDM", pos)
+        if pos < 0:
+            break
+        if pos + 36 <= len(dump):
+            length = struct.unpack_from("<I", dump, pos + 4)[0]
+            if 36 <= length <= 4096 and pos + length <= len(dump) \
+                    and sum(dump[pos:pos + length]) % 256 == 0:
+                add("ACPI MSDM (Windowsキー)", pos, length, "高",
+                    "MSDM ****", "チェックサム一致")
+        pos += 4
+
+    # SMBIOS anchors.
+    for sig in (b"_SM3_", b"_SM_"):
+        pos = 0
+        while True:
+            pos = dump.find(sig, pos)
+            if pos < 0:
+                break
+            add("SMBIOSアンカー", pos, 64, "中", sig.decode(),
+                "DMI実体は近傍のFV/NVRAM側にあることが多い")
+            pos += len(sig)
+
+    # Windows-key-shaped strings present in dump but not at the mapped
+    # official position (or official has a placeholder there).
+    for m in KEY_RE.finditer(dump):
+        token = m.group(0).decode()
+        if len(set(token.replace("-", ""))) <= 2:
+            continue  # XXXXX-XXXXX... style placeholder
+        if official_delta is not None:
+            o_off = m.start() - official_delta
+            if 0 <= o_off and official[o_off:o_off + len(token)] == m.group(0):
+                continue  # same in official: not board-unique evidence
+        add("Windowsキー候補", m.start(), len(token), "中", mask(token),
+            "公式側に同一文字列なし。誤検出ならチェックを外す")
+
+    # Labelled serial / service tag / UUID / MAC strings (ASCII).
+    for m in LABEL_RE.finditer(dump):
+        label = m.group(1).decode(errors="replace")
+        value = m.group(2).decode(errors="replace")
+        if value.lower() in ("number", "address", "tag"):
+            continue
+        add(f"{label} 候補", m.start(2), len(m.group(2)), "中",
+            mask(value), "ラベル近傍の文字列")
+
+    # Placeholders in official where dump has real data at mapped position:
+    # that range is exactly where the vendor expects board data to be kept.
+    if official_delta is not None:
+        for ph in PLACEHOLDERS:
+            pos = 0
+            while True:
+                pos = official.find(ph, pos)
+                if pos < 0:
+                    break
+                d_off = pos + official_delta
+                if 0 <= d_off and d_off + len(ph) <= len(dump):
+                    dump_slice = dump[d_off:d_off + len(ph)]
+                    if dump_slice != ph and dump_slice.strip(b"\x00\xff "):
+                        preview = dump_slice.split(b"\x00")[0][:24]
+                        try:
+                            text = preview.decode()
+                        except UnicodeDecodeError:
+                            text = "****"
+                        add("DMIプレースホルダ対応箇所", d_off, len(ph), "高",
+                            mask(text) if text else "****",
+                            f"公式側は {ph.decode(errors='replace')!r}")
+                pos += len(ph)
+
+    # Identity-bearing FVs are handled as segments; note ranges inside an FV
+    # so the user knows byte-level restore may affect FV file checksums.
+    for p in out:
+        for fv in dump_fvs:
+            if fv.offset <= p.offset < fv.end:
+                p.note = (p.note + " / FV内: 可能ならFVごと保持が安全").strip(" /")
+                break
+    return sorted(out, key=lambda p: p.offset)
+
+
+# ---------------------------------------------------------------- analysis
+
+def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
+    dump = Path(dump_path).read_bytes()
+    official = Path(official_path).read_bytes()
+    a = Analysis(
+        dump_path=str(dump_path), official_path=str(official_path),
+        dump_size=len(dump), official_size=len(official),
+        dump_sha256=sha256(dump), official_sha256=sha256(official),
+        classification="不明", confidence="低",
+    )
+    a.dump_regions = parse_ifd(dump)
+    a.official_regions = parse_ifd(official)
+    a.dump_fvs = scan_fvs(dump)
+    a.official_fvs = scan_fvs(official)
+
+    if not a.dump_regions:
+        a.reasons.append("ダンプ先頭にIntel Flash Descriptorが無い。"
+                         "AMD/単一BIOS region/2チップ構成の可能性。全体を1区画として扱う")
+        a.dump_regions = [Region(1, "BIOS", 0, len(dump))]
+
+    bios_region = next((r for r in a.dump_regions if r.name == "BIOS"), None)
+    official_delta: int | None = None   # dump_offset - official_offset
+    mapped: list[tuple[Region, int]] = []  # (dump region, official offset)
+
+    if a.official_regions and len(official) == len(dump):
+        a.classification = "フルSPIイメージ"
+        a.confidence = "高"
+        a.reasons.append(f"公式側にもFlash Descriptorがあり、サイズがダンプと一致"
+                         f" ({fmt_size(len(dump))})")
+        official_delta = 0
+        mapped = [(r, r.base) for r in a.dump_regions]
+        a.synthesizable = True
+    else:
+        # Exact region-size match (BIOS region only / ME only, the common case).
+        exact = [r for r in a.dump_regions if r.size == len(official)]
+        # Prefer BIOS, then ME, when several regions share a size.
+        exact.sort(key=lambda r: {"BIOS": 0, "ME/CSME": 1}.get(r.name, 2))
+        if exact:
+            r = exact[0]
+            a.classification = f"{r.name} regionのみ（フル）"
+            a.confidence = "高"
+            a.reasons.append(f"公式サイズ {fmt_size(len(official))} がダンプの"
+                             f"{r.name} region ({hex(r.base)}+{fmt_size(r.size)}) と一致")
+            if a.official_fvs:
+                a.reasons.append(f"公式側にUEFI FVを{len(a.official_fvs)}個検出")
+            official_delta = r.base
+            mapped = [(r, 0)]
+            a.synthesizable = True
+        else:
+            delta, matched, total = block_match_delta(dump, official)
+            coverage = matched / total if total else 0.0
+            if delta is not None and matched >= 4 and coverage >= 0.25 \
+                    and 0 <= delta and delta + len(official) <= len(dump):
+                a.classification = "部分／差分スライス（位置特定済み）"
+                a.confidence = "高" if coverage >= 0.6 else "中"
+                a.reasons.append(
+                    f"4KiBブロック照合: {matched}/{total} ({coverage:.0%}) が"
+                    f"ダンプ {hex(delta)} への配置で一致。公式はフルではなく一部")
+                official_delta = delta
+                a.synthesizable = True
+                seg = Segment(
+                    name="公式スライス", dump_offset=delta, size=len(official),
+                    official_offset=0,
+                    diff_ratio=diff_ratio(dump[delta:delta + len(official)], official),
+                    ff_ratio=ff_ratio(official),
+                    recommendation="置き換え候補（一致ブロック以外が実質の更新部分）",
+                    replace=True, kind="slice",
+                    note="スライス外の区画はダンプのまま")
+                a.segments.append(seg)
+            elif bios_region and len(official) < bios_region.size \
+                    and a.official_fvs:
+                # Trimmed BIOS region (trailing FF omitted) is common, and the
+                # boot block sits at the top, so end-alignment is plausible —
+                # but not proven. Refuse to auto-place it.
+                a.classification = "トリム済みBIOS regionの可能性（要確認）"
+                a.confidence = "低"
+                a.reasons.append(
+                    f"公式 {fmt_size(len(official))} < BIOS region "
+                    f"{fmt_size(bios_region.size)} でFVはあるが、ブロック照合で"
+                    "配置を証明できなかった。末尾FF省略なら終端合わせだが、"
+                    "推測では合成しない。BIOSUtilitiesの展開結果か、"
+                    "regionサイズちょうどのファイルを用意してほしい")
+            elif Path(official_path).suffix.lower() in (".exe", ".rcv", ".cap", ".cab"):
+                a.classification = "コンテナ（展開が必要）"
+                a.reasons.append("そのままではregionとして配置できない。"
+                                 "BIOSUtilitiesで展開してから再解析する")
+            else:
+                a.reasons.append("サイズ一致もブロック照合も成立せず、配置を特定できない")
+
+    # Region rows for full / exact-region cases.
+    if mapped:
+        mapped_names = {r.name for r, _ in mapped}
+        for r in a.dump_regions:
+            off = next((o for rr, o in mapped if rr.name == r.name), None)
+            if off is None:
+                a.segments.append(Segment(
+                    name=r.name, dump_offset=r.base, size=r.size,
+                    official_offset=None, diff_ratio=None,
+                    ff_ratio=ff_ratio(dump[r.base:r.end]),
+                    recommendation="公式に無いので保持", replace=False,
+                    protected=r.name in KEEP_BY_DEFAULT))
+            else:
+                d = diff_ratio(dump[r.base:r.end], official[off:off + r.size])
+                keep = r.name in KEEP_BY_DEFAULT
+                rec = ("個体固有/設定を含むため保持を推奨" if keep else
+                       "置き換え候補" if d > 0.001 else "ほぼ同一（置き換えても同じ）")
+                a.segments.append(Segment(
+                    name=r.name, dump_offset=r.base, size=r.size,
+                    official_offset=off, diff_ratio=d,
+                    ff_ratio=ff_ratio(official[off:off + r.size]),
+                    recommendation=rec, replace=not keep, protected=keep))
+        _ = mapped_names
+
+    a.protected = find_protected(dump, official, official_delta,
+                                 a.dump_regions, a.dump_fvs)
+
+    # FV sub-rows inside the BIOS region: identity FVs default to keep, which
+    # preserves FV/file checksums better than byte-level restore.
+    if bios_region and official_delta is not None and a.synthesizable:
+        for fv in a.dump_fvs:
+            if not (bios_region.base <= fv.offset < bios_region.end):
+                continue
+            o_off = fv.offset - official_delta
+            if o_off < 0 or o_off + fv.size > len(official):
+                continue
+            identity = (
+                KNOWN_FV_GUIDS.get(fv.guid) in ("NVRAM", "VariableStore")
+                or any(fv.offset <= p.offset < fv.end for p in a.protected)
+            )
+            d = diff_ratio(dump[fv.offset:fv.end], official[o_off:o_off + fv.size])
+            label = KNOWN_FV_GUIDS.get(fv.guid, "FV")
+            a.segments.append(Segment(
+                name=f"  └ {label} {fv.guid[:8]}…", dump_offset=fv.offset,
+                size=fv.size, official_offset=o_off, diff_ratio=d,
+                ff_ratio=ff_ratio(official[o_off:o_off + fv.size]),
+                recommendation=("個体情報/NVRAMを含む可能性。保持を推奨"
+                                if identity else "BIOS region置き換えに追随"),
+                replace=not identity, protected=identity, kind="fv",
+                note="保持するとregion置き換え後にこのFVだけダンプへ戻す"))
+
+    a.segments.sort(key=lambda s: (s.dump_offset, 0 if s.kind == "region" else 1))
+    return a
+
+
+# ---------------------------------------------------------------- synthesis
+
+@dataclass
+class BuildResult:
+    output_path: str
+    sha256: str
+    size: int
+    report_path: str
+    checks: list[str]
+    uefiextract: str
+
+
+def synthesize(analysis: Analysis, output_path: str | Path,
+               uefiextract_path: str | None = None) -> BuildResult:
+    if not analysis.synthesizable:
+        raise ValueError(f"合成不可: {analysis.classification}。"
+                         "配置が証明できていないファイルは書き込まない")
+    dump = Path(analysis.dump_path).read_bytes()
+    official = Path(analysis.official_path).read_bytes()
+    if sha256(dump) != analysis.dump_sha256 or sha256(official) != analysis.official_sha256:
+        raise ValueError("解析後にファイルが変わっている。再解析してほしい")
+    out = bytearray(dump)
+    checks: list[str] = []
+
+    # 1) region / slice replacements, 2) FV keeps, 3) protected ranges.
+    for seg in analysis.segments:
+        if seg.kind in ("region", "slice") and seg.replace \
+                and seg.official_offset is not None:
+            out[seg.dump_offset:seg.dump_offset + seg.size] = \
+                official[seg.official_offset:seg.official_offset + seg.size]
+            checks.append(f"置換: {seg.name} {hex(seg.dump_offset)}+{fmt_size(seg.size)}")
+    for seg in analysis.segments:
+        if seg.kind == "fv" and not seg.replace:
+            out[seg.dump_offset:seg.dump_offset + seg.size] = \
+                dump[seg.dump_offset:seg.dump_offset + seg.size]
+            checks.append(f"保持(FV): {seg.name.strip()} {hex(seg.dump_offset)}")
+    for p in analysis.protected:
+        if p.enabled:
+            out[p.offset:p.offset + p.size] = dump[p.offset:p.offset + p.size]
+            checks.append(f"保護復元: {p.kind} {hex(p.offset)}+{p.size}B")
+
+    # Verification: size, protected equality, replaced equality, IFD, FVs.
+    assert len(out) == len(dump)
+    checks.append(f"サイズ一致: {fmt_size(len(out))} == ダンプ")
+    for p in analysis.protected:
+        if p.enabled and bytes(out[p.offset:p.offset + p.size]) != dump[p.offset:p.offset + p.size]:
+            raise AssertionError(f"保護範囲が一致しない: {p.kind}")
+    checks.append("有効な保護範囲はすべてダンプと一致")
+    if dump[0x10:0x14] == IFD_SIGNATURE:
+        checks.append("Flash Descriptor署名: " +
+                      ("維持" if out[0x10:0x14] == IFD_SIGNATURE else "消失（異常）"))
+    checks.append(f"出力内FV: {len(scan_fvs(bytes(out)))}個"
+                  f"（ダンプ {len(analysis.dump_fvs)}個 / 公式 {len(analysis.official_fvs)}個）")
+
+    output_path = Path(output_path)
+    if output_path.resolve() in (Path(analysis.dump_path).resolve(),
+                                 Path(analysis.official_path).resolve()):
+        raise ValueError("入力ファイルへの上書きは禁止")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(bytes(out))
+    digest = sha256(bytes(out))
+    Path(str(output_path) + ".sha256").write_text(
+        f"{digest}  {output_path.name}\n", encoding="utf-8")
+
+    uefi_msg = run_uefiextract(output_path, uefiextract_path)
+    checks.append(uefi_msg)
+
+    report = {
+        "classification": analysis.classification,
+        "confidence": analysis.confidence,
+        "reasons": analysis.reasons,
+        "dump": {"path": analysis.dump_path, "size": analysis.dump_size,
+                 "sha256": analysis.dump_sha256},
+        "official": {"path": analysis.official_path, "size": analysis.official_size,
+                     "sha256": analysis.official_sha256},
+        "output": {"path": str(output_path), "size": len(out), "sha256": digest},
+        "segments": [asdict(s) for s in analysis.segments],
+        "protected": [asdict(p) for p in analysis.protected],
+        "checks": checks,
+    }
+    report_path = Path(str(output_path) + ".report.json")
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+    return BuildResult(str(output_path), digest, len(out), str(report_path),
+                       checks, uefi_msg)
+
+
+def find_uefiextract(explicit: str | None = None) -> str | None:
+    if explicit:
+        return explicit if Path(explicit).exists() or shutil.which(explicit) else None
+    for name in ("UEFIExtract", "uefiextract", "UEFIExtract.exe"):
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    return None
+
+
+def run_uefiextract(image: Path, explicit: str | None = None) -> str:
+    exe = find_uefiextract(explicit)
+    if not exe:
+        return "UEFIExtract: 未検出（内部FV走査のみ実施。パスを指定すれば検査する）"
+    try:
+        proc = subprocess.run([exe, str(image), "report"], cwd=str(image.parent),
+                              capture_output=True, text=True, timeout=180)
+    except Exception as e:  # noqa: BLE001 - report, don't crash the build
+        return f"UEFIExtract: 実行失敗 {e}"
+    report_file = Path(str(image) + ".report.txt")
+    detail = ""
+    if report_file.exists():
+        text = report_file.read_text(errors="replace")
+        bad = [ln for ln in text.splitlines()
+               if "parse error" in ln.lower() or "invalid" in ln.lower()]
+        detail = f"、レポート{len(text.splitlines())}行" + \
+                 (f"、要確認行{len(bad)}件（レポート参照）" if bad else "、parse error行なし")
+    return f"UEFIExtract: 終了コード{proc.returncode}{detail}"
+
+
+# ------------------------------------------------------- BIOSUtilities glue
+
+def find_biosutilities(explicit: str | None = None) -> str | None:
+    if explicit:
+        return explicit if Path(explicit).exists() or shutil.which(explicit) else None
+    for cand in (Path.home() / "BIOSUtilities" / "main.py",
+                 Path.home() / "biosutilities" / "main.py"):
+        if cand.exists():
+            return str(cand)
+    return shutil.which("biosutilities")
+
+
+def run_biosutilities(official_path: str | Path, work_dir: str | Path,
+                      explicit: str | None = None) -> tuple[list[Path], str]:
+    """Extract a vendor container. Returns (extracted files, log text)."""
+    tool = find_biosutilities(explicit)
+    if not tool:
+        return [], ("BIOSUtilitiesが見つからない。main.pyのパスを指定するか、"
+                    "展開済みの.bin/.romを選んでほしい")
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    before = {p for p in work.rglob("*") if p.is_file()}
+    if tool.endswith(".py"):
+        import sys
+        cmd = [sys.executable, tool, "-o", str(work), str(official_path)]
+    else:
+        cmd = [tool, "-o", str(work), str(official_path)]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        log = f"$ {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}\n終了コード{proc.returncode}"
+    except Exception as e:  # noqa: BLE001
+        return [], f"BIOSUtilities実行失敗: {e}"
+    after = sorted(p for p in work.rglob("*") if p.is_file() and p not in before)
+    return after, log
+
+
+def score_extracted_candidate(path: Path, dump_size: int,
+                              region_sizes: list[int]) -> int:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return -1
+    score = 0
+    if len(data) == dump_size:
+        score += 50
+    if len(data) in region_sizes:
+        score += 40
+    if parse_ifd(data):
+        score += 20
+    score += min(len(scan_fvs(data)), 10)
+    name = path.name.lower()
+    if "bios" in name or "system" in name:
+        score += 10
+    if path.suffix.lower() in (".bin", ".rom"):
+        score += 5
+    return score
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="BIOS chip image builder (core CLI)")
+    ap.add_argument("dump")
+    ap.add_argument("official", nargs="?",
+                    help="省略するとダンプのみ診断")
+    ap.add_argument("-o", "--output", help="合成先（省略時は解析のみ）")
+    ap.add_argument("--uefiextract", help="UEFIExtractのパス")
+    args = ap.parse_args()
+    if not args.official:
+        import diagnostics as dg
+        print(dg.format_diagnosis(dg.diagnose(args.dump)))
+        raise SystemExit(0)
+    result = analyze(args.dump, args.official)
+    print(f"判定: {result.classification}（確度{result.confidence}）")
+    for r in result.reasons:
+        print(f"  - {r}")
+    for s in result.segments:
+        diff = "-" if s.diff_ratio is None else f"{s.diff_ratio:.2%}"
+        print(f"  [{'x' if s.replace else ' '}] {s.name:28s} "
+              f"{hex(s.dump_offset):>10s} {fmt_size(s.size):>9s} 差分{diff:>8s} "
+              f"{'保護 ' if s.protected else ''}{s.recommendation}")
+    for p in result.protected:
+        print(f"  保護: {p.kind} {hex(p.offset)}+{p.size}B 確度{p.confidence} {p.preview}")
+    if args.output:
+        built = synthesize(result, args.output, args.uefiextract)
+        print(f"出力: {built.output_path}\nSHA-256: {built.sha256}")
+        for c in built.checks:
+            print(f"  - {c}")

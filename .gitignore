@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+*.bin
+*.rom
+*.rcv
+*.exe
+*.cap
+*.diagnosis.json
+*.report.json
+*.report.txt
+*.sha256
