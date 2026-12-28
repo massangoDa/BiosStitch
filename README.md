@@ -1,17 +1,14 @@
-# BiosStitch v0.2
+# BiosStitch v0.2.1
 
-BIOSチップに書き込むバイナリを、**元のダンプ**と**公式ファイル**から合成するGUIツール。
+BIOSチップに書き込むバイナリを、**元のダンプ**と**公式ファイル**から合成するGUI専用ツール。
+入口は `gui.py` のみで、CLIは無い。
 手作業でやっていた「展開 → 区画比較 → 残す/置き換える → 合成 → ハッシュ → 検査」を自動化する。
 
 ## ダンプのみ診断
 
 公式ファイルが無くても、ダンプ単体で「どこが壊れて見えるか」を解析できる。
-GUIの「ダンプのみ診断」ボタン、またはCLIで公式ファイルを省略する。
-
-```fish
-python bios_builder.py dump.bin
-python diagnostics.py dump.bin --json dump.diagnosis.json
-```
+GUIでダンプを選んで「ダンプのみ診断」ボタンを押す。診断レポートは
+ダンプの隣に `.diagnosis.json` として保存される。
 
 見るのは構造的な破損で、重大度（致命／重大／注意／情報）と根拠、次の一手を出す。
 
@@ -78,12 +75,6 @@ pip install PySide6
 python gui.py
 ```
 
-CLIでも解析・合成できる:
-
-```fish
-python bios_builder.py dump.bin official_bios.bin
-python bios_builder.py dump.bin official_bios.bin -o repaired.bin
-```
 
 ## テスト
 

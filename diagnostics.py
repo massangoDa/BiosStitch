@@ -403,16 +403,3 @@ def format_diagnosis(d: Diagnosis) -> str:
     lines.append("限界:")
     lines += [f"  - {r}" for r in d.limitations]
     return "\n".join(lines)
-
-
-if __name__ == "__main__":
-    import argparse
-    ap = argparse.ArgumentParser(description="BIOSダンプ単体診断")
-    ap.add_argument("dump")
-    ap.add_argument("--json", help="診断レポートJSONの出力先")
-    args = ap.parse_args()
-    result = diagnose(args.dump)
-    print(format_diagnosis(result))
-    if args.json:
-        Path(args.json).write_text(diagnosis_to_json(result), encoding="utf-8")
-        print(f"レポート: {args.json}")

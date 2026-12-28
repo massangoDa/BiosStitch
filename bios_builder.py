@@ -667,34 +667,3 @@ def score_extracted_candidate(path: Path, dump_size: int,
     if path.suffix.lower() in (".bin", ".rom"):
         score += 5
     return score
-
-
-if __name__ == "__main__":
-    import argparse
-    ap = argparse.ArgumentParser(description="BIOS chip image builder (core CLI)")
-    ap.add_argument("dump")
-    ap.add_argument("official", nargs="?",
-                    help="省略するとダンプのみ診断")
-    ap.add_argument("-o", "--output", help="合成先（省略時は解析のみ）")
-    ap.add_argument("--uefiextract", help="UEFIExtractのパス")
-    args = ap.parse_args()
-    if not args.official:
-        import diagnostics as dg
-        print(dg.format_diagnosis(dg.diagnose(args.dump)))
-        raise SystemExit(0)
-    result = analyze(args.dump, args.official)
-    print(f"判定: {result.classification}（確度{result.confidence}）")
-    for r in result.reasons:
-        print(f"  - {r}")
-    for s in result.segments:
-        diff = "-" if s.diff_ratio is None else f"{s.diff_ratio:.2%}"
-        print(f"  [{'x' if s.replace else ' '}] {s.name:28s} "
-              f"{hex(s.dump_offset):>10s} {fmt_size(s.size):>9s} 差分{diff:>8s} "
-              f"{'保護 ' if s.protected else ''}{s.recommendation}")
-    for p in result.protected:
-        print(f"  保護: {p.kind} {hex(p.offset)}+{p.size}B 確度{p.confidence} {p.preview}")
-    if args.output:
-        built = synthesize(result, args.output, args.uefiextract)
-        print(f"出力: {built.output_path}\nSHA-256: {built.sha256}")
-        for c in built.checks:
-            print(f"  - {c}")
