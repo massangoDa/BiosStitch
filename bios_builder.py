@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import lzma
 import os
 import queue
 import re
@@ -118,8 +119,10 @@ class Segment:
     recommendation: str
     replace: bool
     protected: bool = False
-    kind: str = "region"          # region | fv | slice
+    kind: str = "region"          # region | fv | gap | slice
     note: str = ""
+    # Explicit flag for "推奨を適用"; never infer it from recommendation text.
+    recommend_replace: bool = False
 
 
 @dataclass
@@ -296,17 +299,185 @@ def block_match_delta(dump: bytes, official: bytes, block: int = 0x1000):
 
 # ------------------------------------------------------- protected data
 
+_LZMA_SECTION_GUID = "ee4e5898-3914-4259-9d6e-dc7bd79403cf"
+_VSS_GUIDS = (
+    "ddcf3616-3275-4164-98b6-fe85707ffe7d",   # EDK2 variable store (no auth)
+    "aaf32c78-947b-439a-a180-2e144ec37792",   # EDK2 variable store (auth)
+)
+
+
+def _looks_like_nvar(blob: bytes) -> bool:
+    """True when blob starts like an AMI NVAR store or EDK2 var store."""
+    if blob[:4] == b"NVAR" or b"NVAR" in blob[:0x10]:
+        return True
+    if len(blob) >= 16:
+        g = str(uuid.UUID(bytes_le=blob[:16]))
+        if g in _VSS_GUIDS:
+            return True
+    return False
+
+
+def boot_guard_measured_ranges(data: bytes) -> list[tuple[int, int]]:
+    """Dump-offset ranges covered by the Boot Guard IBB digest.
+
+    Anything restored from the old dump inside these ranges changes the
+    measured IBB and fails verified boot, so protected ranges there must
+    not be kept. Returns [] when no Boot Guard manifest is present.
+    """
+    if len(data) < 0x100:
+        return []
+    pos = data.rfind(b"__ACBP__", max(0, len(data) - (4 << 20)))
+    if pos < 0:
+        return []
+    blob = data[pos:pos + 0x4000]
+    ibbs = blob.find(b"__IBBS__")
+    if ibbs < 0:
+        return []
+    layouts = []
+    for base_off in (0x60, 0x38):
+        p = ibbs + base_off
+        if p + 4 > len(blob):
+            continue
+        alg, hsize = struct.unpack_from("<HH", blob, p)
+        if alg not in (4, 0x0B, 0x0C) or not (1 <= hsize <= 64) \
+                or p + 4 + hsize > len(blob):
+            continue
+        if base_off == 0x38:
+            # CBnT: IbbHash struct at +0x38, then PostIbbHash at +4.
+            q = p + 4 + hsize + 4
+            if q + 4 > len(blob):
+                continue
+            alg, hsize = struct.unpack_from("<HH", blob, q)
+            if alg not in (4, 0x0B, 0x0C) or not (1 <= hsize <= 64):
+                continue
+            p = q
+        layouts.append(p + 4 + hsize)
+    ranges: list[tuple[int, int]] = []
+    for p in layouts:
+        if p >= len(blob):
+            continue
+        count = blob[p]
+        p += 1
+        if not (0 < count <= 32) or p + count * 12 > len(blob):
+            continue
+        for flags_at in (2, 0):
+            got = []
+            ok = True
+            for i in range(count):
+                seg = p + i * 12
+                flags = struct.unpack_from("<H", blob, seg + flags_at)[0]
+                base_phys, size = struct.unpack_from("<II", blob, seg + 4)
+                if flags & 1:
+                    continue
+                if base_phys > 0xFF000000:
+                    off = len(data) - (0x100000000 - base_phys)
+                else:
+                    off = base_phys
+                if off < 0 or size == 0 or off + size > len(data):
+                    ok = False
+                    break
+                got.append((off, off + size))
+            if ok and got:
+                ranges.extend(got)
+        if ranges:
+            break
+    return sorted(set(ranges))
+
+
+def _lzma_decompress_store(payload: bytes) -> bytes | None:
+    """Decompress an LZMA-alone payload (with or without 4-byte prefix)."""
+    for candidate in (payload, payload[4:] if len(payload) > 17 else b""):
+        if len(candidate) < 14:
+            continue
+        try:
+            out = lzma.decompress(candidate, format=lzma.FORMAT_ALONE)
+        except (lzma.LZMAError, EOFError):
+            continue
+        if out and len(out) <= (64 << 20):
+            return out
+    return None
+
+
+def _ffs_file_nvar_kind(data: bytes, pos: int, size: int) -> str | None:
+    """Classify a FFS file that holds NVRAM variables (raw or compressed).
+
+    Only a store whose NVAR/var-store header is at the start counts:
+    a huge compressed code volume that merely embeds the letters NVAR
+    deep inside must not be mistaken for an identity store.
+    """
+    body = data[pos + 24:pos + size]
+    if _looks_like_nvar(body[:0x40]):
+        return "AMI NVAR" if b"NVAR" in body[:0x10] else "EDK2変数ストア"
+    if size > (1 << 18):
+        return None  # large compressed code volume, not a small var store
+    p = pos + 24
+    end = pos + size
+    while p + 4 <= end:
+        ssize = data[p] | (data[p + 1] << 8) | (data[p + 2] << 16)
+        stype = data[p + 3]
+        if ssize < 4 or p + ssize > end:
+            break
+        if stype == 0x02 and ssize >= 0x18 + 14:
+            guid = str(uuid.UUID(bytes_le=data[p + 4:p + 20]))
+            data_off = struct.unpack_from("<H", data, p + 20)[0]
+            if guid == _LZMA_SECTION_GUID and 0x18 <= data_off < ssize:
+                unpacked = _lzma_decompress_store(data[p + data_off:p + ssize])
+                if unpacked and _looks_like_nvar(unpacked[:0x40]):
+                    return "NVAR（LZMA圧縮）"
+        p += (ssize + 3) & ~3
+    return None
+
+
+def _iter_ffs_files(data: bytes, fv: Fv):
+    """Yield (offset, size) for FFS files in one FV."""
+    pos = (fv.offset + fv.header_len + 7) & ~7
+    while pos + 24 <= fv.end:
+        header = data[pos:pos + 24]
+        if header == b"\xff" * 24 or header == b"\x00" * 24:
+            break
+        size = header[20] | (header[21] << 8) | (header[22] << 16)
+        if size < 24 or pos + size > fv.end:
+            break
+        yield pos, size
+        pos += (size + 7) & ~7
+
+
+def is_nv_store_fv(data: bytes, fv: Fv) -> bool:
+    """FV dedicated to NVRAM variables (NVRAM GUID or NVAR store file)."""
+    if KNOWN_FV_GUIDS.get(fv.guid) == "NVRAM":
+        return True
+    head = data[fv.offset:min(fv.end, fv.offset + 0x200)]
+    if b"NVAR" in head:
+        return True
+    for pos, size in _iter_ffs_files(data, fv):
+        body = data[pos + 24:min(pos + size, pos + 24 + 0x40)]
+        if _looks_like_nvar(body):
+            return True
+        break
+    return False
+
+
 def find_protected(dump: bytes, official: bytes,
                    official_delta: int | None,
                    regions: list[Region],
                    dump_fvs: list[Fv]) -> list[ProtectedRange]:
     out: list[ProtectedRange] = []
+    measured = boot_guard_measured_ranges(dump)
 
     def add(kind, off, size, conf, preview, note=""):
         if off < 0 or size <= 0 or off + size > len(dump):
             return
-        if any(p.offset == off and p.size == size and p.kind == kind for p in out):
+        # Old bytes inside a Boot Guard measured range would break the
+        # IBB digest: never "protect" (restore) them from the dump.
+        if any(off < end and off + size > start for start, end in measured):
             return
+        # Skip a range already covered by a larger protected range (e.g.
+        # the Windows key inside a DVAR store).
+        if any(p.offset <= off and off + size <= p.offset + p.size
+               for p in out):
+            return
+        out[:] = [p for p in out
+                  if not (off <= p.offset and p.offset + p.size <= off + size)]
         out.append(ProtectedRange(kind, off, size, conf, preview, True, note))
 
     # GbE MAC (first 6 bytes of the GbE region, plus the usual mirror).
@@ -336,6 +507,50 @@ def find_protected(dump: bytes, official: bytes,
                 add("ACPI MSDM (Windowsキー)", pos, length, "高",
                     "MSDM ****", "チェックサム一致")
         pos += 4
+
+    # Dell DVAR board-identity store (service tag, Windows key, model...).
+    # A real store starts on a 4 KiB boundary and fills consecutive
+    # non-FF flash blocks (it can contain short FF gaps internally);
+    # protect that block-aligned extent (capped at 128 KiB).
+    for m in re.finditer(rb"DVAR", dump):
+        off = m.start()
+        if off % 0x1000 != 0:
+            continue
+        end = off
+        while end + 0x1000 <= len(dump) and end - off < 0x20000:
+            blk = dump[end:end + 0x1000]
+            if blk == b"\xff" * 0x1000 or blk == b"\x00" * 0x1000:
+                break
+            end += 0x1000
+        if end - off >= 0x100:
+            add("Dell DVAR（個体設定）", off, end - off, "高",
+                "DVAR ****", "Dell個体設定（シリアル/キー/機種情報）を含む")
+
+    # Dell PPID record (piece-part ID / service tag string).
+    for m in re.finditer(rb"PPID", dump):
+        off = m.start()
+        if off % 0x1000 != 0:
+            continue
+        end = off
+        while end < len(dump) and end - off < 0x200:
+            if dump[end:end + 4] == b"\xff\xff\xff\xff":
+                break
+            end += 1
+        if end - off >= 12:
+            printed = re.findall(rb"[\x20-\x7e]{6,}", dump[off + 4:end])
+            text = printed[0].decode("ascii", errors="ignore") if printed else ""
+            add("Dell PPID（シリアル情報）", off, end - off, "高",
+                "PPID " + (mask(text) if text else "****"),
+                "サービス情報/シリアルを含む")
+
+    # NVRAM variable store FFS files (raw NVAR or small LZMA-wrapped NVAR).
+    for fv in dump_fvs:
+        for pos, size in _iter_ffs_files(dump, fv):
+            kind = _ffs_file_nvar_kind(dump, pos, size)
+            if kind:
+                add("NVRAM変数ストア（FFS）", pos, size, "高",
+                    f"{kind} ****",
+                    "NVRAM変数を含むFFSファイル。保持すると設定/SecureBoot等を維持")
 
     # SMBIOS anchors.
     for sig in (b"_SM3_", b"_SM_"):
@@ -405,6 +620,8 @@ def find_protected(dump: bytes, official: bytes,
     # Identity-bearing FVs are handled as segments; note ranges inside an FV
     # so the user knows byte-level restore may affect FV file checksums.
     for p in out:
+        if p.kind.startswith("NVRAM変数ストア"):
+            continue  # whole FFS file range: restoring it keeps its checksum
         for fv in dump_fvs:
             if fv.offset <= p.offset < fv.end:
                 p.note = (p.note + " / FV内: 可能ならFVごと保持が安全").strip(" /")
@@ -491,7 +708,8 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
                     ff_ratio=ff_ratio(official),
                     recommendation="置き換え候補（一致ブロック以外が実質の更新部分）",
                     replace=True, kind="slice",
-                    note="スライス外の区画はダンプのまま")
+                    note="スライス外の区画はダンプのまま",
+                    recommend_replace=True)
                 a.segments.append(seg)
             elif bios_region and len(official) < bios_region.size \
                     and a.official_fvs:
@@ -515,7 +733,6 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
 
     # Region rows for full / exact-region cases.
     if mapped:
-        mapped_names = {r.name for r, _ in mapped}
         for r in a.dump_regions:
             off = next((o for rr, o in mapped if rr.name == r.name), None)
             if off is None:
@@ -528,17 +745,21 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
             else:
                 d = diff_ratio(dump[r.base:r.end], official[off:off + r.size])
                 keep = r.name in KEEP_BY_DEFAULT
-                if r.name == "Descriptor" and dump[0x10:0x14] != IFD_SIGNATURE:
+                broken_descriptor = (
+                    r.name == "Descriptor"
+                    and dump[0x10:0x14] != IFD_SIGNATURE)
+                if broken_descriptor:
                     rec = "置き換え候補（Descriptor署名が壊れている）"
                 else:
                     rec = ("個体固有/設定を含むため保持を推奨" if keep else
                            "置き換え候補" if d > 0.001 else "ほぼ同一（置き換えても同じ）")
+                want_replace = broken_descriptor or (not keep and d > 0.001)
                 a.segments.append(Segment(
                     name=r.name, dump_offset=r.base, size=r.size,
                     official_offset=off, diff_ratio=d,
                     ff_ratio=ff_ratio(official[off:off + r.size]),
-                    recommendation=rec, replace=not keep, protected=keep))
-        _ = mapped_names
+                    recommendation=rec, replace=want_replace, protected=keep,
+                    recommend_replace=want_replace))
 
     a.protected = find_protected(dump, official, official_delta,
                                  a.dump_regions, a.dump_fvs)
@@ -552,12 +773,25 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
             o_off = fv.offset - official_delta
             if o_off < 0 or o_off + fv.size > len(official):
                 continue
+            # An FV is replaced as a unit only when it is genuinely
+            # identity-bearing (NVRAM FV, or holds DVAR/PPID/keys etc.).
+            # A code FV that merely contains one NVRAM store file is
+            # replaced normally; that file is restored byte-for-byte from
+            # the dump by the protected-range step, so code stays new
+            # while the variable store keeps its checksum/contents.
             identity = (
                 KNOWN_FV_GUIDS.get(fv.guid) == "NVRAM"
-                or any(fv.offset <= p.offset < fv.end for p in a.protected)
+                or is_nv_store_fv(dump, fv)
+                or any(fv.offset <= p.offset < fv.end
+                       and not p.kind.startswith("NVRAM変数ストア")
+                       for p in a.protected)
             )
             d = diff_ratio(dump[fv.offset:fv.end], official[o_off:o_off + fv.size])
             label = KNOWN_FV_GUIDS.get(fv.guid, "FV")
+            if identity and is_nv_store_fv(dump, fv):
+                label = "NVRAM"
+            elif identity and KNOWN_FV_GUIDS.get(fv.guid) != "NVRAM":
+                label = "個体情報FV"
             a.segments.append(Segment(
                 name=f"  └ {label} {fv.guid[:8]}…", dump_offset=fv.offset,
                 size=fv.size, official_offset=o_off, diff_ratio=d,
@@ -565,7 +799,8 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
                 recommendation=("個体情報/NVRAMを含む可能性。保持を推奨"
                                 if identity else "BIOS region置き換えに追随"),
                 replace=not identity, protected=identity, kind="fv",
-                note="保持するとregion置き換え後にこのFVだけダンプへ戻す"))
+                note="保持するとregion置き換え後にこのFVだけダンプへ戻す",
+                recommend_replace=not identity))
 
     # Gap children: BIOS-region bytes outside any FV (boot block, FIT,
     # padding). They are selectable children like FVs, so the parent
@@ -596,7 +831,8 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
                 ff_ratio=ff_ratio(official[o_off:o_off + end - start]),
                 recommendation="置き換え候補（起動コードを含む）",
                 replace=True, protected=False, kind="gap",
-                note="FVに属さないBIOS region部分"))
+                note="FVに属さないBIOS region部分",
+                recommend_replace=True))
     a.segments.sort(key=lambda s: (s.dump_offset, 0 if s.kind == "region" else 1))
     return a
 
@@ -613,22 +849,38 @@ class BuildResult:
     uefiextract: str
 
 
-def build_output_bytes(analysis: Analysis) -> tuple[bytes, list[str]]:
+def build_output_bytes(analysis: Analysis, dump: bytes | None = None,
+                       official: bytes | None = None) -> tuple[bytes, list[str]]:
     """Compute the synthesized image in memory (no file written).
 
     The GUI right panel uses this for the before/after preview, so the
     previewed SHA-256 and changed ranges are exactly what synthesize()
-    would save -- not an estimate from diff ratios.
+    would save -- not an estimate from diff ratios.  Callers that
+    already read and cached the input files may pass them as `dump` /
+    `official`; their SHA-256 is still verified against the analysis so
+    a stale cache cannot slip through.
     """
     if not analysis.synthesizable:
         raise ValueError(f"合成不可: {analysis.classification}。"
                          "配置が証明できていないファイルは書き込まない")
-    dump = Path(analysis.dump_path).read_bytes()
-    official = Path(analysis.official_path).read_bytes()
+    if dump is None:
+        dump = Path(analysis.dump_path).read_bytes()
+    if official is None:
+        official = Path(analysis.official_path).read_bytes()
     if sha256(dump) != analysis.dump_sha256 or sha256(official) != analysis.official_sha256:
         raise ValueError("解析後にファイルが変わっている。再解析してほしい")
     out = bytearray(dump)
     checks: list[str] = []
+
+    def copy_into(off: int, size: int, src_off: int, label: str) -> None:
+        """Copy exactly `size` bytes; never resize `out` by accident."""
+        if off < 0 or off + size > len(out):
+            raise ValueError(f"ダンプ側の範囲が不正: {label} "
+                             f"0x{off:x}+0x{size:x}")
+        if src_off < 0 or src_off + size > len(official):
+            raise ValueError(f"公式側の範囲が足りない: {label} "
+                             f"0x{src_off:x}+0x{size:x} > {len(official):#x}")
+        out[off:off + size] = official[src_off:src_off + size]
 
     # Children decide: when FV sub-rows exist inside a region, the
     # parent region row is display-only and never replaces by itself.
@@ -646,15 +898,15 @@ def build_output_bytes(analysis: Analysis) -> tuple[bytes, list[str]]:
             < seg.dump_offset + seg.size for c in fv_children)
         if seg.kind in ("region", "slice") and seg.official_offset is not None \
                 and (child_replaced if has_children(seg) else seg.replace):
-            out[seg.dump_offset:seg.dump_offset + seg.size] = \
-                official[seg.official_offset:seg.official_offset + seg.size]
+            copy_into(seg.dump_offset, seg.size, seg.official_offset,
+                      seg.name.strip())
             checks.append(f"置換: {seg.name} {hex(seg.dump_offset)}+{fmt_size(seg.size)}")
     for seg in fv_children:
         if seg.official_offset is None:
             continue
         if seg.replace:
-            out[seg.dump_offset:seg.dump_offset + seg.size] = \
-                official[seg.official_offset:seg.official_offset + seg.size]
+            copy_into(seg.dump_offset, seg.size, seg.official_offset,
+                      seg.name.strip())
             checks.append(f"置換(FV): {seg.name.strip()} {hex(seg.dump_offset)}")
         else:
             out[seg.dump_offset:seg.dump_offset + seg.size] = \
@@ -665,12 +917,16 @@ def build_output_bytes(analysis: Analysis) -> tuple[bytes, list[str]]:
             out[p.offset:p.offset + p.size] = dump[p.offset:p.offset + p.size]
             checks.append(f"保護復元: {p.kind} {hex(p.offset)}+{p.size}B")
 
-    # Verification: size, protected equality, replaced equality, IFD, FVs.
-    assert len(out) == len(dump)
+    # Verification: size, protected equality, IFD, FVs.  Explicit raises
+    # (not assert, which `python -O` strips) so a bad mapping can never
+    # be written to a chip silently.
+    if len(out) != len(dump):
+        raise ValueError(f"合成後のサイズがダンプと一致しない: "
+                         f"{len(out)} != {len(dump)}")
     checks.append(f"サイズ一致: {fmt_size(len(out))} == ダンプ")
     for p in analysis.protected:
         if p.enabled and bytes(out[p.offset:p.offset + p.size]) != dump[p.offset:p.offset + p.size]:
-            raise AssertionError(f"保護範囲が一致しない: {p.kind}")
+            raise ValueError(f"保護範囲が一致しない: {p.kind}")
     checks.append("有効な保護範囲はすべてダンプと一致")
     if dump[0x10:0x14] == IFD_SIGNATURE:
         checks.append("Flash Descriptor署名: " +
@@ -700,6 +956,27 @@ def changed_ranges(before: bytes, after: bytes,
     if len(before) != len(after):
         ranges.append((n, max(len(before), len(after))))
     return ranges
+
+
+def count_changed_bytes(before: bytes, after: bytes,
+                        block: int = 0x1000) -> int:
+    """Number of bytes that differ, comparing 4KiB blocks first.
+
+    Whole blocks that compare equal are skipped at C speed; inside a
+    differing block, XOR + `bytes.count(0)` counts in C as well, so
+    this stays fast even for a fully replaced 16-64 MiB image.
+    """
+    n = min(len(before), len(after))
+    changed = abs(len(before) - len(after))
+    for start in range(0, n, block):
+        end = min(start + block, n)
+        ca, cb = before[start:end], after[start:end]
+        if ca == cb:
+            continue
+        size = end - start
+        xor = int.from_bytes(ca, "big") ^ int.from_bytes(cb, "big")
+        changed += size - xor.to_bytes(size, "big").count(0)
+    return changed
 
 
 def synthesize(analysis: Analysis, output_path: str | Path,
@@ -881,10 +1158,16 @@ def run_uefiextract(image: Path, explicit: str | None = None,
     detail = ""
     if report_file.exists():
         text = report_file.read_text(errors="replace")
-        bad = [ln for ln in text.splitlines()
-               if "parse error" in ln.lower() or "invalid" in ln.lower()]
-        detail = f"、レポート{len(text.splitlines())}行" + \
-                 (f"、要確認行{len(bad)}件（レポート参照）" if bad else "、parse error行なし")
+        lines = text.splitlines()
+        # UEFIExtract labels normal placeholder/deleted entries as
+        # "Invalid" (FPT placeholders, old NVAR versions), so those must
+        # not be counted as problems. Only actual parser errors matter.
+        bad = [ln for ln in lines
+               if re.search(r"\b(parse error|error|failed|corrupt|"
+                            r"truncated|unparsable)\b", ln, re.I)]
+        detail = f"、レポート{len(lines)}行" + (
+            f"、エラー行{len(bad)}件（レポート参照）" if bad
+            else "、パースエラー行なし")
     return f"UEFIExtract: 終了コード{code}{detail}"
 
 

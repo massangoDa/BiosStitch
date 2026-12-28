@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import platform
 import shutil
 import stat
@@ -20,9 +19,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 PROJECT_DIR = Path(__file__).resolve().parent
 TOOLS_DIR = PROJECT_DIR / "tools"
@@ -125,7 +125,16 @@ def tools_ready() -> bool:
             and m.get("venv_requirements") == BIOSUTILITIES_COMMIT)
 
 
+def _check_github_url(url: str) -> None:
+    """Refuse non-https / non-GitHub URLs *before* any request is made."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname not in (
+            "github.com", "codeload.github.com"):
+        raise ValueError(f"取得元が公式GitHubではない: {url}")
+
+
 def _download(url: str, dest: Path, progress) -> None:
+    _check_github_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": "BiosStitch"})
     with urllib.request.urlopen(req, timeout=120) as resp, \
             open(dest, "wb") as out:
@@ -137,8 +146,6 @@ def _download(url: str, dest: Path, progress) -> None:
             if progress and total:
                 progress(f"ダウンロード中 {dest.name}: "
                          f"{done * 100 // total}%")
-    if not url.startswith("https://github.com/"):
-        raise ValueError(f"取得元が公式GitHubではない: {url}")
 
 
 def _verify_sha256(path: Path, expected: str) -> None:
@@ -152,16 +159,28 @@ def _verify_sha256(path: Path, expected: str) -> None:
 
 def _safe_extract(zip_path: Path, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
+    dest_root = dest.resolve()
     with zipfile.ZipFile(zip_path) as zf:
         for info in zf.infolist():
             name = info.filename
-            parts = Path(name).parts
-            if Path(name).is_absolute() or ".." in parts or ":" in parts[0]:
+            # Treat backslash as a separator too, so a Windows-style
+            # traversal entry is rejected on every platform.
+            normalized = name.replace("\\", "/")
+            parts = PurePosixPath(normalized).parts
+            if (not normalized or "\x00" in normalized
+                    or normalized.startswith("/") or ".." in parts
+                    or (parts and ":" in parts[0])):
                 raise ValueError(f"zip内の危険なパスを拒否: {name}")
             mode = info.external_attr >> 16
             if stat.S_ISLNK(mode):
                 raise ValueError(f"zip内のシンボリックリンクを拒否: {name}")
-            target = dest / name
+            target = dest.joinpath(*parts)
+            try:
+                resolved = target.resolve()
+            except OSError as e:
+                raise ValueError(f"zip内のパスを解決できない: {name}") from e
+            if resolved != dest_root and dest_root not in resolved.parents:
+                raise ValueError(f"zip内のパスが展開先の外を指す: {name}")
             if info.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue
@@ -258,7 +277,7 @@ def ensure_tools(progress=None) -> dict:
         proc = subprocess.run(
             [str(venv_python()), "-m", "pip", "install",
              "--disable-pip-version-check", "-r", str(req)],
-            capture_output=True, text=True, timeout=900)
+            check=False, capture_output=True, text=True, timeout=900)
         if proc.returncode != 0:
             raise RuntimeError(
                 "依存関係のインストールに失敗した:\n"

@@ -244,3 +244,25 @@ def test_extracted_bin_not_extracted(tmp_path):
     files, log = bb.run_biosutilities(f, tmp_path / "work")
     assert files == [f]
     assert "展開しない" in log
+
+
+def test_protection_skips_boot_guard_measured_range():
+    import bios_builder as bb
+    img = bytearray(_boot_guard_image())
+    # DVAR-looking block inside the IBB measured segment: restoring old
+    # bytes there would fail the Boot Guard digest, so it must not be
+    # offered as a protected range.
+    img[0x80000:0x80010] = b"DVAR" + b"\x22" * 12
+    ps = bb.find_protected(bytes(img), b"", None, [], [])
+    assert not any(p.offset <= 0x80000 < p.offset + p.size for p in ps)
+
+
+def test_verify_bootability_boot_guard_tamper():
+    good = _boot_guard_image()
+    checks = dg.verify_bootability(good)
+    bg = [c for c in checks if c.title == "Boot Guard"]
+    assert bg and bg[0].level == "ok" and "IBBダイジェスト一致" in bg[0].detail
+    bad = _boot_guard_image(tamper=True)
+    checks = dg.verify_bootability(bad)
+    bg = [c for c in checks if c.title == "Boot Guard"]
+    assert bg and bg[0].level == "bad"

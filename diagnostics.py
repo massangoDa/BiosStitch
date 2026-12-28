@@ -16,6 +16,7 @@ import json
 import math
 import re
 import struct
+import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -63,12 +64,229 @@ class Diagnosis:
     passed_checks: list[str] = field(default_factory=list)
 
 
+@dataclass
+class BootCheck:
+    level: str      # ok | warn | bad | info
+    title: str
+    detail: str
+
+
 def entropy(data: bytes) -> float:
     if not data:
         return 0.0
     counts = Counter(data)
     n = len(data)
     return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def _malformed_fv_headers(data: bytes,
+                          fvs: list[bb.Fv]) -> list[tuple[int, str, int, int, str]]:
+    """Find plausible FV headers that scan_fvs rejected.
+
+    A corrupted FV length/checksum makes the whole FV disappear from
+    `scan_fvs`, which used to yield no finding at all even though every
+    file in that volume is unreachable. Report them explicitly.
+    """
+    known_offsets = {fv.offset for fv in fvs}
+    out: list[tuple[int, str, int, int, str]] = []
+    pos = 0
+    while True:
+        pos = data.find(b"_FVH", pos)
+        if pos < 0:
+            break
+        start = pos - 40
+        pos += 4
+        if start < 0 or start in known_offsets or start + 56 > len(data):
+            continue
+        try:
+            guid = str(uuid.UUID(bytes_le=data[start + 16:start + 32]))
+        except ValueError:
+            continue
+        if guid not in bb.KNOWN_FV_GUIDS:
+            continue
+        header_len = struct.unpack_from("<H", data, start + 48)[0]
+        if not (0x38 <= header_len <= 0x1000):
+            continue
+        length = struct.unpack_from("<Q", data, start + 32)[0]
+        reasons = []
+        if length == 0 or length % 8 != 0:
+            reasons.append(f"長さ {length:#x} が8の倍数でない/0")
+        if start + length > len(data):
+            reasons.append(f"FV末尾 {start + length:#x} がファイル範囲外")
+        if start + header_len <= len(data) and header_len % 2 == 0:
+            words = struct.unpack_from(f"<{header_len // 2}H", data, start)
+            hsum = sum(words) & 0xFFFF
+            if hsum != 0:
+                reasons.append(f"ヘッダチェックサム不一致（合計={hsum:#06x}）")
+        if reasons:
+            hsum = 0
+            if start + header_len <= len(data) and header_len % 2 == 0:
+                hsum = sum(struct.unpack_from(
+                    f"<{header_len // 2}H", data, start)) & 0xFFFF
+            out.append((start, guid, length, hsum, "、".join(reasons)))
+    return out
+
+
+def verify_bootability(data: bytes) -> list[BootCheck]:
+    """Structural checks on a synthesized image before/after saving.
+
+    These are the checks that can be proven from the image itself:
+    descriptor/regions, FV headers, reset vector, FFS/compressed sections,
+    Boot Guard signature chain and IBB digest, NVRAM/NVAR integrity.
+    Whether the board actually boots also depends on PCH fuses, ME
+    configuration and hardware, which an image alone cannot prove.
+    """
+    checks: list[BootCheck] = []
+
+    def add(level: str, title: str, detail: str = "") -> None:
+        checks.append(BootCheck(level, title, detail))
+
+    # ---- size / flash descriptor / regions
+    if len(data) in COMMON_CHIP_SIZES:
+        add("ok", "サイズ", f"{len(data)} B（{bb.fmt_size(len(data))}）")
+    else:
+        add("warn", "サイズ", f"{len(data)} B は一般的なチップ容量ではない")
+
+    regions = bb.parse_ifd(data)
+    descriptor_ok = bool(regions)
+    if not regions:
+        recovered, _ev = bb.descriptor_regions(data)
+        if recovered:
+            regions = recovered
+            add("bad", "Flash Descriptor",
+                "署名が壊れている（FLREG表から区画は読めるが起動しない）")
+        else:
+            add("warn", "Flash Descriptor",
+                "署名なし（BIOS region単体/AMD構成なら正常）")
+    if regions:
+        overlap = [(a.name, b.name) for a, b in zip(regions, regions[1:])
+                   if b.base < a.end]
+        out_of_range = [r.name for r in regions if r.end > len(data)]
+        if overlap:
+            add("bad", "区画の重なり",
+                ", ".join(f"{a}×{b}" for a, b in overlap))
+        elif out_of_range:
+            add("bad", "区画が範囲外", ", ".join(out_of_range))
+        elif descriptor_ok:
+            names = ", ".join(r.name for r in regions)
+            add("ok", "Flash Descriptor", f"署名あり・{len(regions)}区画（{names}）")
+
+    bios = next((r for r in regions if r.name == "BIOS"), None)
+    scope = bios or bb.Region(1, "BIOS", 0, len(data))
+    fvs_all = bb.scan_fvs(data)
+    fvs = [fv for fv in fvs_all if scope.base <= fv.offset < scope.end]
+
+    # ---- FV headers
+    malformed = _malformed_fv_headers(data, fvs_all)
+    bad_hdr = []
+    for fv in fvs:
+        if fv.offset + fv.header_len <= len(data) and fv.header_len % 2 == 0:
+            hsum = sum(struct.unpack_from(
+                f"<{fv.header_len // 2}H", data, fv.offset)) & 0xFFFF
+            if hsum != 0:
+                bad_hdr.append(f"0x{fv.offset:x} 合計={hsum:#06x}")
+    if malformed:
+        detail = "; ".join(
+            f"0x{off:x} {guid} {why}" for off, guid, _ln, _hs, why in malformed[:4])
+        add("bad", "FVヘッダ破損",
+            f"{len(malformed)}件のFVが認識できない（{detail}）")
+    elif bad_hdr:
+        add("bad", "FVヘッダチェックサム",
+            f"{len(bad_hdr)}件不一致: " + ", ".join(bad_hdr[:4]))
+    elif fvs:
+        add("ok", "FVヘッダ", f"{len(fvs)}個すべて認識・チェックサム正常")
+    else:
+        add("bad", "FVヘッダ", "BIOS region内にFVが見つからない")
+
+    # ---- reset vector
+    top = scope.end
+    if top >= 0x100:
+        rv = data[top - 16:top]
+        if rv == b"\xff" * 16 or rv == b"\x00" * 16:
+            add("bad", "リセットベクタ",
+                "末尾16バイトがFF/00（CPUが起動コードを読めない）")
+        elif rv[0] in (0xE9, 0xEA, 0xEB) or b"\xe9" in rv[:4]:
+            add("ok", "リセットベクタ",
+                f"0x{top - 16:08x} にジャンプ命令あり")
+        else:
+            add("warn", "リセットベクタ",
+                f"通常と違う先頭バイト {rv.hex()}")
+
+    # ---- FFS / compressed sections
+    ffs_findings: list[dc.DeepFinding] = []
+    stats = dc.check_ffs(data, fvs_all, ffs_findings)
+    ffs_bad = [f for f in ffs_findings if f.severity == "重大"]
+    if ffs_bad:
+        add("bad", "FFS/圧縮セクション",
+            f"重大{len(ffs_bad)}件: " + "; ".join(
+                f"{f.title}@{'-' if f.offset is None else hex(f.offset)}"
+                for f in ffs_bad[:4]))
+    else:
+        add("ok", "FFS/圧縮セクション",
+            f"ファイル{stats['files']}件 セクション{stats['sections']}件 "
+            f"LZMA展開成功{stats['lzma_ok']}件 破損0件")
+    if stats["tiano"]:
+        add("info", "Tiano圧縮セクション",
+            f"{stats['tiano']}件は未展開（UEFIExtractで確認）")
+
+    # ---- Boot Guard / FIT
+    bg_findings: list[dc.DeepFinding] = []
+    bg_info = dc.check_boot_guard(data, bg_findings)
+    bg_bad = [f for f in bg_findings if f.severity == "重大"]
+    bg_warn = [f for f in bg_findings if f.severity == "注意"]
+    if bg_bad:
+        add("bad", "Boot Guard",
+            "; ".join(f"{f.title}: {f.detail}" for f in bg_bad[:3]))
+    elif bg_info:
+        parts = []
+        if bg_info.get("km_self_signature") is True:
+            parts.append("KM自己署名OK")
+        elif bg_info.get("km_self_signature") is False:
+            parts.append("KM自己署名NG")
+        if bg_info.get("bpm_signature") is True:
+            parts.append("BPM署名OK")
+        elif bg_info.get("bpm_signature") is False:
+            parts.append("BPM署名NG")
+        if bg_info.get("bpm_key_hash_match"):
+            parts.append("BPM鍵照合一致")
+        if bg_info.get("ibb_digest_match") is True:
+            parts.append("IBBダイジェスト一致")
+        elif bg_info.get("ibb_digest_match") is False:
+            parts.append("IBBダイジェスト不一致")
+        if not parts:
+            add("info", "Boot Guard",
+                "FITテーブルあり（Key/Boot Policy Manifestなし。"
+                "Boot Guard未使用構成の可能性）")
+        elif bg_warn:
+            add("warn", "Boot Guard",
+                "; ".join(f.title for f in bg_warn[:3]) + "（" + " / ".join(parts) + "）")
+        else:
+            add("ok", "Boot Guard", " / ".join(parts))
+    else:
+        add("info", "Boot Guard", "FIT/マニフェストなし（対象外の可能性）")
+
+    # ---- NVRAM / NVAR
+    nvar_findings: list[dc.DeepFinding] = []
+    nvar = dc.check_nvar(data, nvar_findings)
+    nvar_bad = [f for f in nvar_findings if f.severity == "重大"]
+    if nvar_bad:
+        add("bad", "NVRAM/NVAR",
+            "; ".join(f"{f.title}: {f.detail}" for f in nvar_bad[:3]))
+    elif nvar.get("entries"):
+        add("ok", "NVRAM/NVAR",
+            f"エントリ{nvar['entries']}件（有効{nvar.get('valid', 0)}件）")
+
+    # ---- ME $FPT presence (only when the ME region is present/not erased)
+    me = next((r for r in regions if r.name == "ME/CSME"), None)
+    if me and bb.ff_ratio(data[me.base:me.end]) < 1.0:
+        head = data[me.base:me.base + 0x1000]
+        bpdt = struct.unpack_from("<I", head, 0)[0] if len(head) >= 4 else 0
+        if b"$FPT" in head or bpdt in (0xAA550000, 0xAA55AA00):
+            add("ok", "ME/CSME", "$FPT（またはBPDT）を確認")
+        else:
+            add("warn", "ME/CSME", "$FPTが見つからない（ME破損の可能性）")
+
+    return checks
 
 
 def _ffs_files(data: bytes, fv: bb.Fv):
@@ -134,6 +352,10 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
             regions = recovered
             descriptor_broken = True
     fvs = bb.scan_fvs(data)
+    for off, guid, length, _hsum, why in _malformed_fv_headers(data, fvs):
+        add("重大", "BIOS/FV", off, "FVヘッダが壊れている（FVとして認識できない）",
+            f"GUID={guid} 長さ={length:#x}（{why}）",
+            "このFV内のファイルが全て読めなくなる。公式側の同FVと比較する")
     bios_region = next((r for r in regions if r.name == "BIOS"), None)
     me_region = next((r for r in regions if r.name == "ME/CSME"), None)
     gbe_region = next((r for r in regions if r.name == "GbE"), None)

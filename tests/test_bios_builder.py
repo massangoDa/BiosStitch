@@ -194,3 +194,116 @@ def test_destroyed_descriptor_regions_recovered_for_synthesis(tmp_path):
     desc.replace = True
     preview, _ = bb.build_output_bytes(a)
     assert preview[0x10:0x14] == bb.IFD_SIGNATURE
+
+
+def test_recommend_replace_flag_is_explicit(tmp_path):
+    dump = write(tmp_path, "dump.bin", DUMP)
+    # Official BIOS region identical to the dump: every region row is
+    # "ほぼ同一（置き換えても同じ）" and must not be recommended.
+    same = write(tmp_path, "same_bios.bin", DUMP[0x400000:])
+    a = bb.analyze(dump, same)
+    bios = next(s for s in a.segments if s.name == "BIOS")
+    assert "ほぼ同一" in bios.recommendation
+    assert not bios.recommend_replace
+    # A different official BIOS is recommended for replacement.
+    other = write(tmp_path, "other_bios.bin", OFFICIAL_BIOS)
+    a2 = bb.analyze(dump, other)
+    bios2 = next(s for s in a2.segments if s.name == "BIOS")
+    assert bios2.recommend_replace
+    assert not next(s for s in a2.segments
+                    if s.name == "ME/CSME").recommend_replace
+    # Broken Descriptor signature is recommended even though the region
+    # is kept by default.
+    broken = bytearray(DUMP)
+    broken[0x10:0x14] = b"\xde\xad\xbe\xef"
+    dump_b = write(tmp_path, "broken.bin", bytes(broken))
+    full = write(tmp_path, "official_full.bin",
+                 make_image(0xBB, b"XYZ9876",
+                            b"XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"))
+    a3 = bb.analyze(dump_b, full)
+    desc = next(s for s in a3.segments if s.name == "Descriptor")
+    assert desc.recommend_replace and desc.official_offset is not None
+
+
+def test_count_changed_bytes():
+    a = bytearray(range(256)) * 40  # 10 KiB
+    b = bytearray(a)
+    b[0] ^= 0xFF
+    b[0x1000:0x1005] = b"\xff" * 5  # positions 0..4 -> all differ
+    assert bb.count_changed_bytes(bytes(a), bytes(b)) == 6
+    assert bb.count_changed_bytes(b"", b"abc") == 3
+    assert bb.count_changed_bytes(b"abc", b"abc") == 0
+
+
+def test_build_output_rejects_short_official_slice(tmp_path):
+    dump = write(tmp_path, "dump.bin", DUMP)
+    official = write(tmp_path, "official_bios.bin", OFFICIAL_BIOS)
+    a = bb.analyze(dump, official)
+    gap = next(s for s in a.segments if s.kind == "gap")
+    gap.replace = True
+    gap.official_offset = len(OFFICIAL_BIOS) - 16  # too short
+    try:
+        bb.build_output_bytes(a)
+    except ValueError as e:
+        assert "公式側" in str(e)
+    else:
+        raise AssertionError("short official slice must raise, not resize")
+
+
+def test_dvar_ppid_protected_and_autoselected(tmp_path):
+    # Dell-style DVAR + PPID identity blocks inside BIOS region must be
+    # detected, masked in previews and restored from the dump.
+    dump_data = bytearray(DUMP)
+    dvar_off = 0x580000
+    dump_data[dvar_off:dvar_off + 0x1000] = (
+        b"DVAR" + b"\x11" * 0xF00 + b"\xff" * 0xFC)
+    dump_data[dvar_off + 0x1000:dvar_off + 0x3000] = b"\xff" * 0x2000
+    ppid_off = 0x585000
+    serial = b"CN0TEST1234567890ABCD"
+    dump_data[ppid_off:ppid_off + 0x40] = (
+        b"PPID\x1e\xff" + serial + b"\xff" * (0x40 - 6 - len(serial)))
+    dump = write(tmp_path, "dump.bin", bytes(dump_data))
+    off = write(tmp_path, "official_bios.bin", OFFICIAL_BIOS)
+    a = bb.analyze(dump, off)
+    kinds = {p.kind: p for p in a.protected}
+    assert "Dell DVAR（個体設定）" in kinds
+    assert "Dell PPID（シリアル情報）" in kinds
+    dvar = kinds["Dell DVAR（個体設定）"]
+    assert dvar.offset == dvar_off and dvar.size == 0x1000
+    # The serial must never appear raw in a preview.
+    assert all(serial.decode() not in p.preview for p in a.protected)
+    bios = next(s for s in a.segments if s.name == "BIOS")
+    assert bios.replace == bios.recommend_replace is True
+    out, _checks = bb.build_output_bytes(a)
+    assert out[dvar_off:dvar_off + 0x1000] == bytes(dump_data[dvar_off:dvar_off + 0x1000])
+    assert out[ppid_off:ppid_off + 6 + len(serial)] == \
+        bytes(dump_data[ppid_off:ppid_off + 6 + len(serial)])
+
+
+def test_nvar_ffs_file_protected_as_file_range():
+    # A code FV that contains one NVAR store FFS file: only that file
+    # range is protected (so the rest of the FV can still be replaced).
+    data = bytearray(b"\xff" * 0x4000)
+    fv = bb.Fv(0, 0x4000, "8c8ce578-8a3d-4f1c-9935-896185c32dd3", 0x48)
+    pos = 0x48
+    size = 24 + 0x100
+    data[pos + 0x12] = 0x01  # RAW
+    data[pos + 0x14:pos + 0x17] = size.to_bytes(3, "little")
+    data[pos + 0x17] = 0xF8
+    data[pos + 24:pos + 28] = b"NVAR"
+    ps = bb.find_protected(bytes(data), b"", None, [], [fv])
+    nv = [p for p in ps if p.kind == "NVRAM変数ストア（FFS）"]
+    assert len(nv) == 1 and nv[0].offset == pos and nv[0].size == size
+
+
+def test_auto_selected_replace_matches_recommendation(tmp_path):
+    dump = write(tmp_path, "dump.bin", DUMP)
+    same = write(tmp_path, "same_bios.bin", DUMP[0x400000:])
+    a = bb.analyze(dump, same)
+    for seg in a.segments:
+        assert seg.replace == seg.recommend_replace, seg.name
+    bios = next(s for s in a.segments if s.name == "BIOS")
+    assert not bios.replace  # identical official -> nothing auto-selected
+    other = write(tmp_path, "other_bios.bin", OFFICIAL_BIOS)
+    a2 = bb.analyze(dump, other)
+    assert next(s for s in a2.segments if s.name == "BIOS").replace

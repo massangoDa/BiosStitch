@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import math
 import re
-import struct
 import uuid
 from collections import Counter
 
@@ -118,18 +117,36 @@ def ffs_sections(data: bytes, file_offset: int, file_size: int) -> list[dict]:
     return out
 
 
-def _strings(chunk: bytes, base: int, limit: int = 8) -> list[str]:
+def _strings(chunk: bytes, base: int, limit: int = 8,
+             masked_ranges: list[tuple[int, int]] | None = None) -> list[str]:
+    """Printable ASCII/UTF-16 strings in the window, secrets redacted.
+
+    Any string overlapping a protected range (serial/MAC/key/NVRAM) is
+    masked as a whole, matching the hex view's `**` masking.
+    """
+    ranges = masked_ranges or []
     found: list[str] = []
+
+    def line_for(m: re.Match, text: str) -> str:
+        text = redact(text)
+        start, end = base + m.start(), base + m.end()
+        if any(start < b and end > a for a, b in ranges):
+            text = bb.mask(text) + "（保護範囲）"
+        return f"0x{base + m.start():08x} {text[:72]}"
+
     for m in re.finditer(rb"[\x20-\x7e]{5,}", chunk):
-        text = redact(m.group(0).decode())
-        if text not in found:
-            found.append(f"0x{base + m.start():08x} {text[:72]}")
+        line = line_for(m, m.group(0).decode())
+        if line not in found:
+            found.append(line)
         if len(found) >= limit:
             return found
     for m in re.finditer(rb"(?:[\x20-\x7e]\x00){5,}", chunk):
-        text = redact(m.group(0).decode("utf-16le", errors="ignore"))
-        if text and all(text not in f for f in found):
-            found.append(f"0x{base + m.start():08x} {text[:72]}")
+        text = m.group(0).decode("utf-16le", errors="ignore")
+        if not text:
+            continue
+        line = line_for(m, text)
+        if all(line not in f for f in found):
+            found.append(line)
         if len(found) >= limit:
             break
     return found
@@ -208,10 +225,19 @@ def describe_address(data: bytes, offset: int,
         lines.append("近くの構造:")
         lines += [f"  {h}" for h in hits]
 
+    masked_ranges = [(p.offset, p.offset + p.size) for p in protected]
     for p in protected:
         if p.offset <= offset < p.offset + p.size:
             lines.append(f"保護範囲内: {p.kind}（確度{p.confidence}）"
                          "値はマスク表示する")
+    if protected:
+        in_window = [p for p in protected
+                     if p.offset < end and p.offset + p.size > start]
+        if in_window and not any(p.offset <= offset < p.offset + p.size
+                                 for p in protected):
+            lines.append("この表示範囲に含まれる保護範囲: "
+                         + ", ".join(f"{p.kind}@0x{p.offset:08x}" for p in in_window[:4])
+                         + ("…" if len(in_window) > 4 else ""))
 
     if chunk:
         ff = chunk.count(0xFF) / len(chunk)
@@ -226,22 +252,40 @@ def describe_address(data: bytes, offset: int,
         lines.append(f"  FF {ff:.1%} / 00 {zero:.1%} / "
                      f"印字可能 {printable:.1%} / エントロピー {ent:.2f}")
 
+    def byte_text(value: int, pos: int) -> str:
+        if any(a <= pos < b for a, b in masked_ranges):
+            return "**"
+        return f"{value:02x}"
+
     if after is not None and len(after) == len(data):
         after_chunk = after[start:end]
         diffs = [start + i for i, (a, b) in enumerate(zip(chunk, after_chunk))
                  if a != b]
         if diffs:
             lines.append(f"差分: 表示範囲で {len(diffs):,}バイト変化"
-                         f"（最初 0x{diffs[0]:08x}、最後 0x{diffs[-1]:08x}）")
-            lines.append("  上段=置き換え前、下段=置き換え後。"
-                         "色が付いたバイトが変わる")
+                         f"（置換前 → 置換後）")
+            first, last = diffs[0], diffs[-1]
+            lines.append(
+                f"  最初の変化: 0x{first:08x} "
+                f"{byte_text(data[first], first)}→{byte_text(after[first], first)}"
+                f" / 最後の変化: 0x{last:08x} "
+                f"{byte_text(data[last], last)}→{byte_text(after[last], last)}")
+            shown = diffs[:10]
+            parts = [f"0x{p:08x} {byte_text(data[p], p)}→{byte_text(after[p], p)}"
+                     for p in shown]
+            lines.append("  変化バイト: " + ", ".join(parts)
+                         + (f" …他{len(diffs) - len(shown)}バイト"
+                            if len(diffs) > len(shown) else ""))
+            lines.append("  16進表示: 変化した16バイト行だけ『< 前』『> 後』の"
+                         "2行、同じ行は1行で表示。色付きが変化したバイト")
         else:
-            lines.append("差分: 表示範囲では変化なし")
+            lines.append("差分: この表示範囲では変化しません"
+                         "（置換対象外・保護範囲・または同一内容）")
     else:
-        lines.append("差分: 公式/合成プレビューが無いのでダンプのみ表示")
+        lines.append("差分: まだ比較・解析していないので置換前（ダンプ）のみ表示")
 
-    strings = _strings(chunk, start)
+    strings = _strings(chunk, start, masked_ranges=masked_ranges)
     if strings:
-        lines.append("文字列（秘密らしい値はマスク）:")
+        lines.append("文字列（秘密らしい値・保護範囲はマスク）:")
         lines += [f"  {s}" for s in strings]
     return lines

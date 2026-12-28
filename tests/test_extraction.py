@@ -89,3 +89,28 @@ def test_streaming_stdin_is_closed(tmp_path):
         timeout=10)
     assert status == "ok" and code == 0
     assert "''" in log
+
+
+def test_safe_extract_rejects_backslash_traversal(tmp_path):
+    import tools_setup
+    import zipfile
+    zpath = tmp_path / "evil_bs.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("..\\evil.txt", "x")
+    try:
+        tools_setup._safe_extract(zpath, tmp_path / "out")
+        raise AssertionError("backslash traversal must be refused")
+    except ValueError:
+        pass
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_download_rejects_non_github_before_network(tmp_path):
+    import tools_setup
+    dest = tmp_path / "x.zip"
+    try:
+        tools_setup._download("http://example.invalid/x.zip", dest, None)
+        raise AssertionError("non-GitHub URL must be refused")
+    except ValueError:
+        pass
+    assert not dest.exists()

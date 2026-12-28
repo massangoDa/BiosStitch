@@ -462,7 +462,17 @@ def check_ffs(data: bytes, fvs: list[bb.Fv],
         states: dict[int, int] = {}
         while pos + 24 <= fv.end:
             header = data[pos:pos + 24]
-            if header == b"\xff" * 24 or header == b"\x00" * 24:
+            if header == b"\xff" * 24:
+                break
+            if header == b"\x00" * 24:
+                # All-zero free space is normal only for 00-erased flash and
+                # only when the rest of the FV is empty too. Zeroed data
+                # followed by real content means a wiped FFS header.
+                if data[pos:fv.end].strip(b"\x00\xff"):
+                    _f(findings, "重大", "BIOS/FFS", pos,
+                       "FFSファイルヘッダが壊れている（00で埋まっている）",
+                       f"FV 0x{fv.offset:x} 内の先頭データが00",
+                       "このFVが破損している。公式側の同FVと比較する")
                 break
             ftype = header[0x12]
             fattrs = header[0x13]
@@ -1204,7 +1214,8 @@ def check_ff_holes(data: bytes, bios: bb.Region | None,
         pos = end
     for off, size in runs:
         inside = next((fv for fv in fvs if fv.offset <= off < fv.end), None)
-        if inside and inside.guid == NV_FV_GUID:
+        if inside and (inside.guid == NV_FV_GUID
+                       or bb.is_nv_store_fv(data, inside)):
             continue  # NVRAM free space
         if inside:
             # Free tail of an FV is normal; a hole followed by more

@@ -9,8 +9,9 @@ synthesis defaults to keeping every segment.
 """
 from __future__ import annotations
 
+import copy
 import html
-import operator
+import json
 import sys
 import threading
 import time
@@ -21,10 +22,10 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGroupBox,
-    QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
-    QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
-    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QProgressBar, QPushButton, QSplitter, QTabWidget, QTableWidget,
+    QTableWidgetItem, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
+    QWidget,
 )
 
 import bios_builder as bb
@@ -76,6 +77,30 @@ class Worker(QThread):
             self.failed.emit("中止した")
             return
         self.done.emit(result)
+
+
+class PreviewJob(QThread):
+    """Compute the exact before/after preview bytes off the UI thread.
+
+    The job works on a deep copy of the analysis taken on the UI thread,
+    so toggling checkboxes while it runs cannot race with it.  Each job
+    carries a generation number; stale results are ignored by the window.
+    """
+    done = Signal(int, object)
+    failed = Signal(int, str)
+
+    def __init__(self, generation: int, fn):
+        super().__init__()
+        self.generation = generation
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            result = self._fn()
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(self.generation, str(e))
+            return
+        self.done.emit(self.generation, result)
 
 
 class RegionMap(QWidget):
@@ -164,14 +189,24 @@ class MainWindow(QMainWindow):
         self.analysis: bb.Analysis | None = None
         self.diagnosis: dg.Diagnosis | None = None
         self.worker: Worker | None = None
+        self.tools_worker: Worker | None = None
         self.extracted_candidates: list[Path] = []
         self.output_path: str | None = None
         self._filling = False
         self._auto_diag_key = None
+        self._auto_analysis_key = None
+        self._analysis_key = None
         self.inspector_address: int | None = None
         self.inspector_title = ""
         self._preview_bytes: bytes | None = None
         self._preview_ranges: list[tuple[int, int]] = []
+        self._preview_gen = 0
+        self._preview_job: PreviewJob | None = None
+        self._preview_job_key: tuple | None = None
+        self._preview_pending: tuple | None = None
+        self._preview_key_done: tuple | None = None
+        self._preview_result: tuple | None = None
+        self._file_cache: dict[str, tuple[int, int, bytes]] = {}
         self._dump_cache: tuple[str, bytes] | None = None
         self._protected_cache: tuple[str, list] | None = None
 
@@ -217,15 +252,11 @@ class MainWindow(QMainWindow):
             left_layout, "ダンプ",
             "チップから読み出した元ファイル。読み取り専用で扱う")
         self.official_edit = self._path_field(
-            left_layout, "公式ファイル（任意）",
-            "メーカー配布のBIOS。診断の比較と合成の置き換え元になる")
-        self.dump_edit.textChanged.connect(
-            lambda _t: (self._refresh_tree(), self._schedule_preview(),
-                        self._schedule_auto_diagnose(),
-                        self._update_next_step()))
-        self.official_edit.textChanged.connect(
-            lambda _t: (self._refresh_tree(), self._schedule_preview(),
-                        self._update_next_step()))
+            left_layout, "公式ファイル（診断だけなら不要）",
+            "メーカー配布のBIOS。合成で置き換える元になる。"
+            "ダンプ単体の診断だけなら空のままでよい")
+        self.dump_edit.textChanged.connect(self._on_dump_changed)
+        self.official_edit.textChanged.connect(self._on_official_changed)
         open_row = QHBoxLayout()
         open_dump_btn = QPushButton("ダンプを開く")
         open_dump_btn.clicked.connect(lambda: self._pick(
@@ -268,32 +299,65 @@ class MainWindow(QMainWindow):
         # and named in the line below; file opening stays on the left.
         buttons = QHBoxLayout()
         self.diagnose_btn = QPushButton("1. 診断（自動）")
-        self.diagnose_btn.setToolTip("ダンプを入れると自動で診断する。"
-                                     "これは再診断用")
+        self.diagnose_btn.setToolTip("ダンプを入れると自動で診断します。"
+                                     "これは再診断用のボタンです")
         self.extract_btn = QPushButton("2. 公式を展開")
+        self.extract_btn.setToolTip(
+            "公式ファイル（.rcv/.exe等）をBIOSUtilitiesで展開し、"
+            "合成に使えるBIOSファイルを見つけます。展開済みの.binなら不要です")
         self.analyze_btn = QPushButton("3. 比較・解析")
-        self.apply_rec_btn = QPushButton("4. 推奨を適用")
+        self.analyze_btn.setToolTip(
+            "ダンプと公式ファイルを比較して置き換え区間を判定し、"
+            "推奨どおりの区間を自動で選択します")
+        self.apply_rec_btn = QPushButton("推奨を選び直す")
         self.apply_rec_btn.setEnabled(False)
-        self.build_btn = QPushButton("5. 合成を保存")
+        self.apply_rec_btn.setToolTip(
+            "解析時に自動選択された推奨区間をもう一度適用します"
+            "（あとから表のチェックで個別に変更できます）")
+        self.clear_rec_btn = QPushButton("すべて残す")
+        self.clear_rec_btn.setEnabled(False)
+        self.clear_rec_btn.setToolTip(
+            "置き換える区画のチェックをすべて外し、ダンプのままにします")
+        self.build_btn = QPushButton("4. 合成を保存")
         self.build_btn.setEnabled(False)
+        self.build_btn.setToolTip(
+            "変わる範囲と起動チェックを確認画面で見てから、"
+            "別ファイルとして保存します（元のファイルは変更しません）")
         self.cancel_btn = QPushButton("中止")
         self.cancel_btn.setEnabled(False)
         self.workflow_buttons = [
             self.diagnose_btn, self.extract_btn, self.analyze_btn,
-            self.apply_rec_btn, self.build_btn]
+            self.build_btn]
+        self._step_labels = {
+            self.diagnose_btn: "診断（自動）",
+            self.extract_btn: "公式を展開",
+            self.analyze_btn: "比較・解析（推奨を自動選択）",
+            self.build_btn: "合成を保存",
+        }
+        self._step_numbers = {btn: i for i, btn in
+                              enumerate(self.workflow_buttons, 1)}
         for btn, slot in (
                 (self.diagnose_btn, self.on_diagnose),
                 (self.extract_btn, self.on_extract),
                 (self.analyze_btn, self.on_analyze),
                 (self.apply_rec_btn, self.on_apply_recommendations),
+                (self.clear_rec_btn, self.on_clear_recommendations),
                 (self.build_btn, self.on_build),
                 (self.cancel_btn, self.on_cancel)):
             btn.clicked.connect(slot)
-            buttons.addWidget(btn)
+        buttons.addWidget(self.diagnose_btn)
+        buttons.addWidget(self.extract_btn)
+        buttons.addWidget(self.analyze_btn)
+        buttons.addWidget(self.build_btn)
+        buttons.addWidget(self.cancel_btn)
         center_layout.addLayout(buttons)
         self.next_step = QLabel("")
         self.next_step.setFont(QFont("", -1, QFont.Weight.Bold))
         self.next_step.setWordWrap(True)
+        self.next_step.setStyleSheet(
+            "QLabel { background-color: #E8F0FE; color: #174EA6;"
+            " border: 1px solid #AECBFA; border-radius: 4px;"
+            " padding: 6px 8px; }")
         center_layout.addWidget(self.next_step)
 
         self.build_reason = QLabel("合成ファイルを保存できない理由: まだ比較・解析していない")
@@ -320,31 +384,100 @@ class MainWindow(QMainWindow):
         font.setPointSize(font.pointSize() + 2)
         self.conclusion.setFont(font)
         center_layout.addWidget(self.conclusion)
+        self.conclusion_legend = QLabel(
+            "記号: ✕異常あり / !注意 / ✓異常未検出 / ?未確認 / i情報　"
+            "｜　区画マップは番地順。クリックか←→キーで選択")
+        self.conclusion_legend.setWordWrap(True)
+        self.conclusion_legend.setStyleSheet("color: gray;")
+        center_layout.addWidget(self.conclusion_legend)
 
         self.region_map = RegionMap()
         self.region_map.selected.connect(self.on_map_selected)
         center_layout.addWidget(self.region_map)
 
-        self.show_info = QCheckBox("情報(i)も表示する")
+        # Three tabs keep the workflow readable: diagnosis findings,
+        # the replacement decision table, and the protected identity
+        # ranges. Tabs 2/3 unlock once comparison/analysis has run.
+        self.center_tabs = QTabWidget()
+        self.center_tabs.setDocumentMode(True)
+
+        diag_tab = QWidget()
+        diag_layout = QVBoxLayout(diag_tab)
+        diag_layout.setContentsMargins(6, 6, 6, 6)
+        diag_layout.addWidget(self._hint_label(
+            "ダンプ単体の検査結果です。行を選ぶと右の「選択項目の詳細」に"
+            "根拠と次の一手、右端にその番地の内容が出ます。"))
+        self.show_info = QCheckBox("情報(i)の項目も表示する")
         self.show_info.toggled.connect(lambda _v: self._fill_findings())
-        center_layout.addWidget(self.show_info)
+        diag_layout.addWidget(self.show_info)
         self.diag_table = self._table(
             ["状態", "検査名", "番地", "詳細", "次の一手"])
+        self._set_header_tooltips(self.diag_table, {
+            "状態": "✕異常あり / !注意 / ✓異常未検出 / ?未確認 / i情報",
+            "検査名": "検査した領域と項目",
+            "番地": "ダンプ内の位置（行を選ぶと右端に内容を表示）",
+            "詳細": "判定の根拠",
+            "次の一手": "おすすめの対応",
+        })
         self.diag_table.itemSelectionChanged.connect(self.on_finding_selected)
-        center_layout.addWidget(self.diag_table, stretch=1)
+        diag_layout.addWidget(self.diag_table, stretch=1)
+        self.center_tabs.addTab(diag_tab, "診断結果")
+
+        seg_tab = QWidget()
+        seg_layout = QVBoxLayout(seg_tab)
+        seg_layout.setContentsMargins(6, 6, 6, 6)
+        seg_layout.addWidget(self._hint_label(
+            "「置き換える」にチェックした区画だけを公式ファイルの内容に"
+            "置き換えます。解析すると推奨区間が自動で選ばれます"
+            "（個体情報・NVRAMは残し、コードは新しくする）。BIOS区画の"
+            "下の子行はFVやFV以外の領域で、置き換えは子行のチェックで決まります。"))
+        rec_row = QHBoxLayout()
+        rec_row.addWidget(self.apply_rec_btn)
+        rec_row.addWidget(self.clear_rec_btn)
+        rec_row.addStretch(1)
+        seg_layout.addLayout(rec_row)
         self.seg_table = self._table(
-            ["置き換える", "区画", "番地", "サイズ", "差分", "推奨", "保護"])
+            ["置き換える", "区画", "番地", "サイズ", "公式との差分", "推奨", "保護"])
+        self._set_header_tooltips(self.seg_table, {
+            "置き換える": "チェックした行を公式ファイルの内容に置き換える",
+            "区画": "区画名／FV名。BIOSの下の子行はFVやFV以外の領域",
+            "番地": "ダンプ内の開始位置（行を選ぶと右端に内容を表示）",
+            "サイズ": "置き換える範囲の大きさ",
+            "公式との差分": "公式ファイルと異なるバイトの割合",
+            "推奨": "ツールのおすすめ（解析時に自動選択。「推奨を選び直す」で再適用）",
+            "保護": "個体情報を含む位置（ME/GbE/NVRAM等）は既定で保持",
+        })
         self.seg_table.itemChanged.connect(self._on_selection_changed)
         self.seg_table.itemSelectionChanged.connect(self.on_segment_selected)
-        self.seg_table.setVisible(False)
-        center_layout.addWidget(self.seg_table, stretch=1)
+        seg_layout.addWidget(self.seg_table, stretch=1)
+        self.center_tabs.addTab(seg_tab, "比較・置き換え")
+
+        prot_tab = QWidget()
+        prot_layout = QVBoxLayout(prot_tab)
+        prot_layout.setContentsMargins(6, 6, 6, 6)
+        prot_layout.addWidget(self._hint_label(
+            "個体情報（シリアル・キー・MACアドレス等）を含む範囲です。"
+            "チェックした範囲は合成時にダンプの値へ戻します。通常は全て"
+            "チェックのままで構いません。"))
         self.prot_table = self._table(
             ["保護する", "種類", "番地", "サイズ", "確度", "プレビュー"])
+        self._set_header_tooltips(self.prot_table, {
+            "保護する": "チェックを外すと公式の内容で上書きされる（非推奨）",
+            "種類": "検出した個体情報の種類",
+            "番地": "ダンプ内の位置（行を選ぶと右端に内容を表示）",
+            "サイズ": "保護するバイト数",
+            "確度": "検出の確かさ（高／中／低）",
+            "プレビュー": "マスク表示した値の例（秘密は表示しない）",
+        })
         self.prot_table.itemChanged.connect(self._on_selection_changed)
         self.prot_table.itemSelectionChanged.connect(
             self.on_protected_selected)
-        self.prot_table.setVisible(False)
-        center_layout.addWidget(self.prot_table, stretch=1)
+        prot_layout.addWidget(self.prot_table, stretch=1)
+        self.center_tabs.addTab(prot_tab, "個体情報の保護")
+
+        self.center_tabs.setTabEnabled(1, False)
+        self.center_tabs.setTabEnabled(2, False)
+        center_layout.addWidget(self.center_tabs, stretch=1)
 
         log_header = QHBoxLayout()
         self.log_box = QCheckBox("ログ")
@@ -407,10 +540,13 @@ class MainWindow(QMainWindow):
         go_btn.clicked.connect(self.on_inspector_go)
         addr_row.addWidget(go_btn)
         self.inspector_context = QComboBox()
-        for label, size in (("前後256B", 256), ("前後1KiB", 1024),
-                            ("前後4KiB", 4096), ("前後16KiB", 16384)):
+        for label, size in (("前後256B", 256), ("前後512B", 512),
+                            ("前後1KiB", 1024), ("前後4KiB", 4096),
+                            ("前後16KiB", 16384)):
             self.inspector_context.addItem(label, size)
         self.inspector_context.setCurrentIndex(2)
+        self.inspector_context.setToolTip(
+            "選択中の番地を中心に表示する範囲の大きさ")
         self.inspector_context.currentIndexChanged.connect(
             lambda _i: self._refresh_inspector())
         addr_row.addWidget(self.inspector_context)
@@ -423,6 +559,14 @@ class MainWindow(QMainWindow):
         diff_row.addWidget(self.prev_diff_btn)
         diff_row.addWidget(self.next_diff_btn)
         inspector_layout.addLayout(diff_row)
+        self.inspector_legend = QLabel(
+            "16進の見方: 変化した16バイト行だけ『< 置換前』と"
+            "『> 置換後』の2行で表示。赤=置換前にあった値 / "
+            "緑=置換後の値 / 黄=選択中の番地 / **=保護範囲（マスク）。"
+            "変化しない行は1行だけ表示します。")
+        self.inspector_legend.setWordWrap(True)
+        self.inspector_legend.setStyleSheet("color: gray;")
+        inspector_layout.addWidget(self.inspector_legend)
         self.inspector_info = QTextEdit(readOnly=True)
         self.inspector_info.setPlainText(
             "区画・所見・比較表の行を押すと、その番地の前後の内容と、"
@@ -449,6 +593,10 @@ class MainWindow(QMainWindow):
         self._auto_diag_timer.setSingleShot(True)
         self._auto_diag_timer.setInterval(500)
         self._auto_diag_timer.timeout.connect(self._maybe_auto_diagnose)
+        self._auto_analyze_timer = QTimer(self)
+        self._auto_analyze_timer.setSingleShot(True)
+        self._auto_analyze_timer.setInterval(400)
+        self._auto_analyze_timer.timeout.connect(self._maybe_auto_analyze)
 
         self.setCentralWidget(root)
         self._refresh_tree()
@@ -492,6 +640,38 @@ class MainWindow(QMainWindow):
         self._start_tools_setup()
 
     # ------------------------------------------------------------- helpers
+    @staticmethod
+    def _hint_label(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setStyleSheet("color: #6b7280;")
+        return label
+
+    @staticmethod
+    def _set_header_tooltips(table: QTableWidget,
+                             tips: dict[str, str]) -> None:
+        for col in range(table.columnCount()):
+            item = table.horizontalHeaderItem(col)
+            if item is not None and item.text() in tips:
+                item.setToolTip(tips[item.text()])
+
+    def _update_tab_titles(self) -> None:
+        if not hasattr(self, "center_tabs"):
+            return
+        if self.diagnosis is not None:
+            self.center_tabs.setTabText(
+                0, f"診断結果（{self.diag_table.rowCount()}件）")
+        else:
+            self.center_tabs.setTabText(0, "診断結果")
+        if self.analysis is not None:
+            self.center_tabs.setTabText(
+                1, f"比較・置き換え（{len(self.analysis.segments)}件）")
+            self.center_tabs.setTabText(
+                2, f"個体情報の保護（{len(self.analysis.protected)}件）")
+        else:
+            self.center_tabs.setTabText(1, "比較・置き換え")
+            self.center_tabs.setTabText(2, "個体情報の保護")
+
     def _path_field(self, layout, label, tooltip) -> QLineEdit:
         name = QLabel(label)
         name.setToolTip(tooltip)
@@ -718,13 +898,47 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_preview_timer"):
             self._preview_timer.start()
 
+    def _segment_rows(self) -> list[tuple[int, bb.Segment, QTableWidgetItem]]:
+        """Table rows in display order paired with their Segment object.
+
+        The comparison table is sortable, so visual row N is not
+        analysis.segments[N].  Each item carries its Segment in UserRole,
+        which keeps checkbox/protected flags mapped to the right segment
+        even after the user sorts by clicking a column header.
+        """
+        rows = []
+        for row in range(self.seg_table.rowCount()):
+            item = self.seg_table.item(row, 0)
+            if item is None:
+                continue
+            seg = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(seg, bb.Segment):
+                rows.append((row, seg, item))
+        return rows
+
+    def _protected_rows(
+            self) -> list[tuple[int, bb.ProtectedRange, QTableWidgetItem]]:
+        rows = []
+        for row in range(self.prot_table.rowCount()):
+            item = self.prot_table.item(row, 0)
+            if item is None:
+                continue
+            prot = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(prot, bb.ProtectedRange):
+                rows.append((row, prot, item))
+        return rows
+
     def on_segment_selected(self) -> None:
         if not self.analysis:
             return
-        rows = {i.row() for i in self.seg_table.selectedItems()}
-        if not rows:
+        seg = None
+        for item in self.seg_table.selectedItems():
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, bb.Segment):
+                seg = data
+                break
+        if seg is None:
             return
-        seg = self.analysis.segments[min(rows)]
         self.set_inspector(self._first_diff_in(seg.dump_offset, seg.size),
                            f"区画 {seg.name.strip()}")
         self.detail.setPlainText(
@@ -736,93 +950,255 @@ class MainWindow(QMainWindow):
             f"保護: {'あり' if seg.protected else 'なし'}\n"
             f"備考: {seg.note or '（なし）'}")
 
+    # ------------------------------------------------ before/after preview
+    @staticmethod
+    def _preview_selection_key(a: bb.Analysis) -> tuple:
+        return (a.dump_sha256, a.official_sha256,
+                tuple((i, s.replace) for i, s in enumerate(a.segments)),
+                tuple((i, p.enabled) for i, p in enumerate(a.protected)))
+
+    def _invalidate_preview(self) -> None:
+        """Drop cached preview results and make in-flight jobs stale."""
+        self._preview_gen += 1
+        self._preview_pending = None
+        self._preview_key_done = None
+        self._preview_result = None
+        self._preview_bytes = None
+        self._preview_ranges = []
+
+    def _read_file_cached(self, path: str) -> bytes:
+        stat = Path(path).stat()
+        cached = self._file_cache.get(path)
+        if cached and cached[0] == stat.st_size \
+                and cached[1] == stat.st_mtime_ns:
+            return cached[2]
+        data = Path(path).read_bytes()
+        self._file_cache[path] = (stat.st_size, stat.st_mtime_ns, data)
+        return data
+
+    @staticmethod
+    def _preview_header_lines(a: bb.Analysis) -> list[str]:
+        return [
+            "【置き換え前】（ダンプ）",
+            f"  ファイル: {Path(a.dump_path).name}  {bb.fmt_size(a.dump_size)}",
+            f"  SHA-256: {a.dump_sha256}",
+            (f"【公式ファイル】{Path(a.official_path).name}  "
+             f"{bb.fmt_size(a.official_size)}"),
+            f"【判定】{a.classification}（確度{a.confidence}）",
+            "",
+        ]
+
     def _refresh_preview(self) -> None:
         """Right pane: what the image looks like before vs after.
 
-        After-analysis this computes the exact output bytes in memory
-        (same code path as saving), so the SHA-256 and changed ranges
-        shown are the real ones for the current checkbox selection.
+        After-analysis the exact output bytes are computed off the UI
+        thread with the same bb.build_output_bytes() the save path uses,
+        so the SHA-256 and changed ranges shown are the real ones for
+        the current checkbox selection.
         """
         if not hasattr(self, "preview"):
             return
         dump_text = self.dump_edit.text().strip()
         official_text = self.official_edit.text().strip()
-        lines: list[str] = []
         a = self.analysis
         if a is None:
-            self._preview_bytes = None
-            self._preview_ranges = []
-            lines.append("【置き換え前】")
-            lines.append(f"ダンプ: {Path(dump_text).name if dump_text else '未選択'}"
-                         + (f"  {self._file_size_text(dump_text)}" if dump_text else ""))
+            self._invalidate_preview()
+            lines = ["【置き換え前】（ダンプ）",
+                     f"ダンプ: {Path(dump_text).name if dump_text else '未選択'}"
+                     + (f"  {self._file_size_text(dump_text)}" if dump_text else "")]
             if self.diagnosis:
                 lines.append(f"診断: {self.diagnosis.verdict}")
                 lines.append(f"SHA-256: {self.diagnosis.sha256}")
-            lines.append("")
-            lines.append("【置き換え後】")
-            lines.append(f"公式: {Path(official_text).name if official_text else '未選択'}"
-                         + (f"  {self._file_size_text(official_text)}" if official_text else ""))
-            lines.append("比較・解析すると、置き換え後の"
-                         "SHA-256と変化範囲をここに表示する")
+            lines += ["",
+                      "【置き換え後（予定）】",
+                      (f"公式: {Path(official_text).name if official_text else '未選択'}"
+                       + (f"  {self._file_size_text(official_text)}"
+                          if official_text else "")),
+                      ("「3. 比較・解析」を実行すると、置き換え後の"
+                       "正確なSHA-256と変化範囲をここに表示します")]
             self.preview.setPlainText("\n".join(lines))
             return
 
-        chosen = self._selected_replacements()
-        lines.append("【置き換え前】")
-        lines.append(f"ダンプ: {Path(a.dump_path).name}  {bb.fmt_size(a.dump_size)}")
-        lines.append(f"SHA-256: {a.dump_sha256}")
-        lines.append(f"公式: {Path(a.official_path).name}  {bb.fmt_size(a.official_size)}")
-        lines.append(f"判定: {a.classification}（確度{a.confidence}）")
-        lines.append("")
-        lines.append("【置き換え後（予定）】")
+        # Sync the analysis flags with the table check states first.
+        self._selected_replacements()
+        key = self._preview_selection_key(a)
         if not a.synthesizable:
-            lines.append("✕ 合成できない（配置を証明できていない）")
+            self._invalidate_preview()
+            self._preview_key_done = key
+            lines = self._preview_header_lines(a)
+            lines += [
+                "【置き換え後（予定）】",
+                "✕ 合成できない（公式ファイルの配置を証明できていない）",
+                ("  展開済みのBIOS regionファイルか、公式フルイメージを"
+                 "「公式ファイル」に選び直してください。"),
+            ]
             self.preview.setPlainText("\n".join(lines))
+            self._refresh_inspector()
             return
-        if chosen:
-            lines.append(f"置き換える区画 {len(chosen)}件:")
-            for seg in chosen:
-                lines.append(f"  0x{seg.dump_offset:08x} {bb.fmt_size(seg.size)}"
-                             f"  {seg.name.strip().lstrip(chr(0x2514)).strip()}")
+        if key == self._preview_key_done and self._preview_result is not None:
+            self._render_preview_from_result(a)
+            return
+        try:
+            dump_bytes = self._read_file_cached(a.dump_path)
+            official_bytes = self._read_file_cached(a.official_path)
+        except OSError as e:
+            self._preview_bytes = None
+            self._preview_ranges = []
+            self._preview_result = None
+            self._preview_key_done = None
+            lines = self._preview_header_lines(a) + [
+                "【置き換え後（予定）】", f"✕ プレビューできない: {e}"]
+            self.preview.setPlainText("\n".join(lines))
+            self._refresh_inspector()
+            return
+        # Snapshot the selection on the UI thread; the worker only sees
+        # this deep copy and the cached input bytes.
+        snapshot = copy.deepcopy(a)
+        self._preview_gen += 1
+        gen = self._preview_gen
+
+        def work():
+            out, _checks = bb.build_output_bytes(
+                snapshot, dump=dump_bytes, official=official_bytes)
+            return (out,
+                    bb.count_changed_bytes(dump_bytes, out),
+                    bb.changed_ranges(dump_bytes, out),
+                    bb.sha256(out),
+                    dg.verify_bootability(out))
+
+        request = (gen, key, work)
+        if self._preview_job is not None and self._preview_job.isRunning():
+            self._preview_pending = request
+            return
+        self._preview_pending = None
+        self._start_preview_job(request)
+
+    def _start_preview_job(self, request: tuple) -> None:
+        gen, key, work = request
+        self._preview_job_key = key
+        job = PreviewJob(gen, work)
+        job.done.connect(self._preview_done)
+        job.failed.connect(self._preview_failed)
+        job.finished.connect(lambda j=job: self._preview_job_finished(j))
+        self._preview_job = job
+        job.start()
+
+    @staticmethod
+    def _boot_check_lines(checks) -> list[str]:
+        symbols = {"ok": "✓", "warn": "!", "bad": "✕", "info": "i"}
+        n_bad = sum(1 for c in checks if c.level == "bad")
+        n_warn = sum(1 for c in checks if c.level == "warn")
+        n_ok = sum(1 for c in checks if c.level == "ok")
+        if n_bad:
+            head = (f"起動チェック: ✕ 問題あり {n_bad}件"
+                    + (f" / ! 注意 {n_warn}件" if n_warn else ""))
         else:
-            lines.append("置き換える区画なし（ダンプのまま）")
+            head = f"起動チェック: ✓ 構造チェック合格 {n_ok}件"
+            if n_warn:
+                head += f" / ! 注意 {n_warn}件"
+        lines = [head]
+        for c in checks:
+            lines.append(f"  {symbols.get(c.level, '?')} {c.title}: {c.detail}")
+        if not n_bad:
+            lines.append("  ※ 構造上は起動できる形。実際の起動はヒューズ・ME・"
+                         "ハード側でも決まります")
+        return lines
+
+    def _render_preview_from_result(self, a: bb.Analysis) -> None:
+        result = self._preview_result
+        if result is None:
+            return
+        out, changed, ranges, digest, boot_checks = result
+        chosen = sorted((s for s in a.segments if s.replace),
+                        key=lambda s: s.dump_offset)
+        lines = self._preview_header_lines(a)
+        lines.append("【置き換え後（予定）】")
+        if chosen:
+            lines.append(f"置き換える区画: {len(chosen)}件")
+            for seg in chosen:
+                lines.append(
+                    f"  - 0x{seg.dump_offset:08x}  {bb.fmt_size(seg.size)}"
+                    f"  {seg.name.strip().lstrip('└').strip()}")
+        else:
+            lines.append("置き換える区画: 0件（ダンプのまま。内容は変わりません）")
         kept_prot = [p for p in a.protected if p.enabled]
         off_prot = [p for p in a.protected if not p.enabled]
-        lines.append(f"保護復元: {len(kept_prot)}件"
-                     + (f" / ✕ 保護を外した範囲 {len(off_prot)}件: "
-                        + ", ".join(p.kind for p in off_prot) if off_prot else ""))
+        lines.append(f"保護してダンプの値に戻す範囲: {len(kept_prot)}件"
+                     + (f" / 保護を外した範囲: {len(off_prot)}件 ("
+                        + ", ".join(p.kind for p in off_prot) + ")"
+                        if off_prot else ""))
         risky = [s.name.strip() for s in chosen
                  if s.protected and s.kind == "region"]
         if risky:
             lines.append(f"✕ 保護区画を置き換える: {', '.join(risky)}")
-        try:
-            out, _checks = bb.build_output_bytes(a)
-            dump_bytes = Path(a.dump_path).read_bytes()
-        except (OSError, ValueError, AssertionError) as e:
-            lines.append(f"✕ プレビューできない: {e}")
-            self.preview.setPlainText("\n".join(lines))
-            return
-        changed = sum(map(operator.ne, dump_bytes, out))
-        ranges = bb.changed_ranges(dump_bytes, out)
-        self._preview_bytes = out
-        self._preview_ranges = ranges
         lines.append(f"出力サイズ: {bb.fmt_size(len(out))}（ダンプと同じ）")
         lines.append(f"変化するバイト: {changed:,} B"
                      f"（{changed / max(len(out), 1):.2%}）")
-        lines.append(f"SHA-256: {bb.sha256(out)}")
+        lines.append(f"出力のSHA-256: {digest}")
         if self.output_path:
             lines.append(f"保存済み: {self.output_path}")
         if ranges:
-            lines.append("変化範囲（4KiB単位、右端で前後の差分へ移動できる）:")
+            lines.append(f"変化範囲（4KiB単位、{len(ranges)}箇所。"
+                         "右端の◀ ▶で移動）:")
             for start, end in ranges[:12]:
                 lines.append(f"  0x{start:08x} - 0x{end:08x}"
                              f"  {bb.fmt_size(end - start)}")
             if len(ranges) > 12:
-                lines.append(f"  …他{len(ranges) - 12}範囲")
+                lines.append(f"  …他{len(ranges) - 12}箇所")
+        else:
+            lines.append("変化する範囲: なし")
+        lines.append("")
+        lines.extend(self._boot_check_lines(boot_checks))
+        lines.append("")
+        lines.append("この内容で保存するには「4. 合成を保存」を押します。"
+                     if chosen else
+                     "置き換える区画を選ぶと、変化する内容がここに表示されます。")
         self.preview.setPlainText("\n".join(lines))
         self._refresh_inspector()
 
+    def _preview_done(self, gen: int, result: tuple) -> None:
+        if gen != self._preview_gen or self.analysis is None:
+            return
+        key = self._preview_job_key
+        if key != self._preview_selection_key(self.analysis):
+            # The selection changed while this job was running; the
+            # debounced refresh will compute the newer selection.
+            self._schedule_preview()
+            return
+        out, _changed, ranges, _digest, _boot = result
+        self._preview_bytes = out
+        self._preview_ranges = ranges
+        self._preview_result = result
+        self._preview_key_done = key
+        self._render_preview_from_result(self.analysis)
 
+    def _preview_failed(self, gen: int, message: str) -> None:
+        if gen != self._preview_gen:
+            return
+        self._preview_bytes = None
+        self._preview_ranges = []
+        self._preview_result = None
+        self._preview_key_done = None
+        a = self.analysis
+        if a is None:
+            return
+        lines = self._preview_header_lines(a) + [
+            "【置き換え後（予定）】",
+            f"✕ プレビューできない: {message}",
+            ("  入力ファイルが変わった可能性があります。"
+             "「3. 比較・解析」をやり直してください。"),
+        ]
+        self.preview.setPlainText("\n".join(lines))
+        self._refresh_inspector()
+
+    def _preview_job_finished(self, job: PreviewJob) -> None:
+        if job is not self._preview_job:
+            return
+        self._preview_job = None
+        pending = self._preview_pending
+        self._preview_pending = None
+        if pending is not None and pending[0] == self._preview_gen:
+            self._start_preview_job(pending)
 
     # ------------------------------------------------------------- inspector
     def set_inspector(self, offset: int, title: str = "") -> None:
@@ -842,12 +1218,27 @@ class MainWindow(QMainWindow):
         self.set_inspector(offset, "指定番地")
 
     def _first_diff_in(self, start: int, size: int) -> int:
-        """First changed address inside a segment, else its start.
+        """First byte that actually changes inside [start, start+size).
 
-        Clicking a segment should land where it actually changes,
-        not at a possibly identical head (e.g. Descriptor at 0x0
-        while the broken signature is at 0x10).
+        The preview ranges are 4 KiB-granular; clicking a segment should
+        land on the exact changed byte (not the head of a whole 4 KiB
+        block, and not a possibly identical segment start such as
+        Descriptor offset 0 when the broken signature is at 0x10).
         """
+        before = self._dump_bytes()
+        after = self._preview_bytes
+        if before and after and len(before) == len(after) and size > 0:
+            end = min(start + size, len(before))
+            pos = max(0, start)
+            while pos < end:
+                blk_end = min((pos // 0x1000 + 1) * 0x1000, end)
+                if before[pos:blk_end] != after[pos:blk_end]:
+                    for i in range(pos, blk_end):
+                        if before[i] != after[i]:
+                            return i
+                pos = blk_end
+            # No actual byte changed in the segment: keep its start.
+            return max(0, start)
         for range_start, range_end in self._preview_ranges:
             if range_start < start + size and range_end > start:
                 return max(range_start, start)
@@ -857,15 +1248,17 @@ class MainWindow(QMainWindow):
         if not self._preview_ranges:
             return
         current = self.inspector_address or 0
+        starts = [self._first_diff_in(s, max(e - s, 1))
+                  for s, e in self._preview_ranges]
         if direction > 0:
-            targets = [start for start, _end in self._preview_ranges
-                       if start > current]
-            target = targets[0] if targets else self._preview_ranges[0][0]
+            targets = [x for (s, _e), x in zip(self._preview_ranges, starts)
+                       if s > current]
+            target = targets[0] if targets else starts[0]
         else:
-            targets = [start for start, _end in self._preview_ranges
-                       if start < current]
-            target = targets[-1] if targets else self._preview_ranges[-1][0]
-        self.set_inspector(target, "差分範囲")
+            targets = [x for (s, _e), x in zip(self._preview_ranges, starts)
+                       if s < current]
+            target = targets[-1] if targets else starts[-1]
+        self.set_inspector(target, "差分箇所")
 
     def _dump_bytes(self) -> bytes | None:
         path = (self.analysis.dump_path if self.analysis else
@@ -926,20 +1319,35 @@ class MainWindow(QMainWindow):
     def _hex_diff_html(self, before: bytes, after: bytes | None,
                        start: int, end: int, focus: int,
                        protected: list) -> str:
-        """Two lines per 16 bytes: before, then after (→).
+        """Readable hex diff: one line for unchanged 16-byte rows, and
+        `<` (before) / `>` (after) lines for rows that actually change.
 
-        Changed bytes are highlighted; protected identity bytes are
-        masked as ** so serials/keys never reach the screen.
+        Changed bytes are highlighted red (old) / green (new); the
+        selected address is yellow; protected identity bytes show `**`
+        so serials/keys never reach the screen.
         """
         dark = self.palette().window().color().lightness() < 128
-        changed_bg = "#7A1F1F" if dark else "#FFD7D7"
+        old_bg = "#7A1F1F" if dark else "#FFD7D7"
+        new_bg = "#1E5A2A" if dark else "#D7F5DC"
         focus_bg = "#5A4A00" if dark else "#FFF3B0"
+        mask_fg = "#8A8F98"
         masked = [(p.offset, p.offset + p.size) for p in protected]
 
         def is_masked(pos: int) -> bool:
             return any(a <= pos < b for a, b in masked)
 
-        def row(data: bytes, pos: int, other: bytes | None) -> str:
+        def span(text: str, bg: str | None = None, fg: str | None = None) -> str:
+            style = []
+            if bg:
+                style.append(f"background:{bg}")
+            if fg:
+                style.append(f"color:{fg}")
+            if not style:
+                return html.escape(text)
+            return f'<span style="{" ;".join(style)}">{html.escape(text)}</span>'
+
+        def row(data: bytes, other: bytes | None, pos: int, side: str,
+                row_changed: bool) -> str:
             cells, ascii_cells = [], []
             for i in range(16):
                 p = pos + i
@@ -947,36 +1355,52 @@ class MainWindow(QMainWindow):
                     cells.append("  ")
                     ascii_cells.append(" ")
                     continue
+                changed = (row_changed and other is not None
+                           and data[p] != other[p])
                 if is_masked(p):
                     text, ch = "**", "*"
                 else:
                     text = f"{data[p]:02x}"
                     ch = chr(data[p]) if 0x20 <= data[p] < 0x7F else "."
-                changed = other is not None and data[p] != other[p]
+                bg = None
+                fg = mask_fg if is_masked(p) else None
+                if changed:
+                    bg = old_bg if side == "before" else new_bg
                 if p == focus:
-                    text = (f'<span style="background:{focus_bg}">'
-                            f"{text}</span>")
-                elif changed:
-                    text = (f'<span style="background:{changed_bg}">'
-                            f"{text}</span>")
-                cells.append(text)
-                ascii_cells.append(html.escape(ch))
-            return " ".join(cells) + "  |" + "".join(ascii_cells) + "|"
+                    bg = focus_bg
+                cells.append(span(text, bg, fg))
+                ascii_cells.append(span(ch, bg, fg))
+            marker = "&lt; " if side == "before" and row_changed else (
+                "&gt; " if side == "after" and row_changed else "  ")
+            return (marker + f"0x{pos:08x}  " + " ".join(cells)
+                    + "  |" + "".join(ascii_cells) + "|")
 
         out = []
         for pos in range(start, end, 16):
-            out.append(f"0x{pos:08x}  " + row(before, pos, after))
             if after is not None:
-                out.append("          → " + row(after, pos, before))
-        return "<pre>" + "\n".join(out) + "</pre>"
+                row_changed = any(
+                    pos + i < end and before[pos + i] != after[pos + i]
+                    for i in range(16))
+            else:
+                row_changed = False
+            if row_changed:
+                out.append(row(before, after, pos, "before", True))
+                out.append(row(after, before, pos, "after", True))
+            else:
+                out.append(row(before, after, pos, "before", False))
+        return ('<pre style="margin:0;">' + "\n".join(out) + "</pre>")
 
     def on_protected_selected(self) -> None:
         if not self.analysis:
             return
-        rows = {i.row() for i in self.prot_table.selectedItems()}
-        if not rows:
+        p = None
+        for item in self.prot_table.selectedItems():
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, bb.ProtectedRange):
+                p = data
+                break
+        if p is None:
             return
-        p = self.analysis.protected[min(rows)]
         self.detail.setPlainText(
             f"保護範囲: {p.kind}\n番地: 0x{p.offset:08x} から {p.size} B\n"
             f"確度: {p.confidence}\nプレビュー: {p.preview}\n"
@@ -993,6 +1417,108 @@ class MainWindow(QMainWindow):
     def _schedule_auto_diagnose(self) -> None:
         if hasattr(self, "_auto_diag_timer"):
             self._auto_diag_timer.start()
+
+    # --------------------------------------------------- auto analyze flow
+    def _source_key(self, dump: str, official: str):
+        """Stat-based key for (dump, official) so stale results are dropped."""
+        out = []
+        for text in (dump, official):
+            if not text:
+                out.append(None)
+                continue
+            try:
+                st = Path(text).stat()
+                out.append((str(Path(text).resolve()), st.st_size,
+                            st.st_mtime_ns))
+            except OSError:
+                out.append(None)
+        return tuple(out)
+
+    def _on_dump_changed(self, _text=None) -> None:
+        self._refresh_tree()
+        self._schedule_preview()
+        self._update_next_step()
+        dump = self.dump_edit.text().strip()
+        official = self.official_edit.text().strip()
+        dump_key = self._source_key(dump, official)[0]
+        if not dump:
+            self._auto_diag_key = None
+        if self.diagnosis is not None:
+            same = (dump_key is not None
+                    and Path(self.diagnosis.path).resolve()
+                    == Path(dump).resolve())
+            if not same:
+                self._auto_diag_key = None
+                self._reset_results()
+        elif self.analysis is not None and self._analysis_key is not None \
+                and self._analysis_key[0] != dump_key:
+            self._clear_analysis()
+        self._schedule_auto_diagnose()
+
+    def _on_official_changed(self, _text=None) -> None:
+        self._refresh_tree()
+        self._schedule_preview()
+        dump = self.dump_edit.text().strip()
+        official = self.official_edit.text().strip()
+        if self.analysis is not None:
+            key = self._analysis_key
+            if key is None or key[1] != self._source_key(dump, official)[1]:
+                self._clear_analysis()
+        if self.diagnosis is not None and self.analysis is None:
+            self._schedule_auto_analyze()
+        self._update_next_step()
+
+    def _clear_analysis(self) -> None:
+        """Drop only analysis results (keeping the diagnosis)."""
+        self.analysis = None
+        self._analysis_key = None
+        self._auto_analysis_key = None
+        self._filling = True
+        try:
+            self.seg_table.setRowCount(0)
+            self.prot_table.setRowCount(0)
+        finally:
+            self._filling = False
+        self.center_tabs.setTabEnabled(1, False)
+        self.center_tabs.setTabEnabled(2, False)
+        self.apply_rec_btn.setEnabled(False)
+        self.clear_rec_btn.setEnabled(False)
+        self._invalidate_preview()
+        self._update_tab_titles()
+        self._refresh_tree()
+        self._update_build_state()
+
+    def _schedule_auto_analyze(self) -> None:
+        if hasattr(self, "_auto_analyze_timer"):
+            self._auto_analyze_timer.start()
+
+    def _maybe_auto_analyze(self) -> None:
+        """Run comparison automatically once dump + .bin/.rom official exist.
+
+        Containers (.rcv/.exe) are not analyzed directly: step 2 extracts
+        them first and the extracted .bin triggers this again.
+        """
+        dump = self.dump_edit.text().strip()
+        official = self.official_edit.text().strip()
+        if not dump or not official or self.diagnosis is None:
+            return
+        if Path(official).suffix.lower() not in (".bin", ".rom"):
+            return
+        if not Path(dump).is_file() or not Path(official).is_file():
+            return
+        key = self._source_key(dump, official)
+        if any(part is None for part in key):
+            return
+        if self.analysis is not None and self._analysis_key == key:
+            return
+        if key == self._auto_analysis_key:
+            return
+        if self.worker and self.worker.isRunning():
+            self._auto_analyze_timer.start()
+            return
+        self._auto_analysis_key = key
+        self.say("公式ファイルが選ばれたので自動で比較・解析する")
+        self.on_analyze()
 
     def _maybe_auto_diagnose(self) -> None:
         """Diagnose automatically when a dump file is put in.
@@ -1024,19 +1550,25 @@ class MainWindow(QMainWindow):
         """Drop stale results so an old file's detail never lingers."""
         self.diagnosis = None
         self.analysis = None
+        self._analysis_key = None
+        self._auto_analysis_key = None
         self.output_path = None
-        self.conclusion.setText("結論: 診断中…")
+        self.file_info.setText("ダンプを開いてください")
+        self.conclusion.setText("結論: 診断中…" if self.dump_edit.text().strip()
+                                else "結論: ダンプ未選択")
         self.region_map.set_items([])
         self.diag_table.setRowCount(0)
         self.seg_table.setRowCount(0)
         self.prot_table.setRowCount(0)
-        self.seg_table.setVisible(False)
-        self.prot_table.setVisible(False)
+        self.center_tabs.setTabEnabled(1, False)
+        self.center_tabs.setTabEnabled(2, False)
+        self.center_tabs.setCurrentIndex(0)
+        self._update_tab_titles()
         self.apply_rec_btn.setEnabled(False)
+        self.clear_rec_btn.setEnabled(False)
         self.detail.setPlainText("診断が終わると、ここに根拠を表示する")
         self.inspector_address = None
-        self._preview_bytes = None
-        self._preview_ranges = []
+        self._invalidate_preview()
         self._dump_cache = None
         self.inspector_info.setPlainText(
             "区画・所見・比較表の行を押すと、その番地の前後の内容と、"
@@ -1046,7 +1578,12 @@ class MainWindow(QMainWindow):
         self._schedule_preview()
 
     def _update_next_step(self) -> None:
-        """One line naming the next action, and outline that button."""
+        """One line naming the next action, plus step states in the bar.
+
+        Each button carries a symbol: ▶ for the next action, ✓ for a step
+        that is already satisfied. The line below the bar spells out the
+        next action in words for anyone who does not notice the outline.
+        """
         if not hasattr(self, "next_step"):
             return
         dump = self.dump_edit.text().strip()
@@ -1054,42 +1591,66 @@ class MainWindow(QMainWindow):
         running = bool(self.worker and self.worker.isRunning())
         nxt = None
         if running:
-            text = "次: 実行中。終わるまで待つか、中止する"
+            text = "次: 実行中です。終わるまで待つか、「中止」で止めます"
         elif not dump:
-            text = "次: 左でダンプを開く（入れると自動で診断する）"
+            text = "次: 左で「ダンプを開く」を押す（選ぶと自動で診断が始まります）"
         elif self.diagnosis is None:
-            text = "次: 1. 診断（自動で始まらなければ押す）"
+            text = "次: 1. 診断（選んだダンプを自動で診断します。始まらないときは押す）"
             nxt = self.diagnose_btn
         elif not official:
-            text = ("次: 左で公式ファイルを開く"
-                    "（.rcv/.exeなら開いたあと 2. 公式を展開）")
+            text = ("次: 左で公式ファイルを開く（合成する場合。"
+                    ".rcv/.exeなら開いたあと 2. 公式を展開）")
         elif self.analysis is None:
             if Path(official).suffix.lower() in (".rcv", ".exe", ".cap") \
                     and official not in [str(c) for c in
                                          self.extracted_candidates]:
-                text = "次: 2. 公式を展開"
+                text = "次: 2. 公式を展開（公式ファイルからBIOSを取り出す）"
                 nxt = self.extract_btn
             else:
-                text = "次: 3. 比較・解析"
+                text = "次: 3. 比較・解析（ダンプと公式ファイルを比べる）"
                 nxt = self.analyze_btn
+        elif not self.analysis.synthesizable:
+            text = ("次: この公式ファイルは配置を証明できないため合成できません。"
+                    "展開済みのBIOSファイルや公式フルイメージを選び直してください")
         elif not self.build_btn.isEnabled():
-            text = "次: 置き換える区画を選ぶか、4. 推奨を適用"
-            nxt = self.apply_rec_btn
+            text = ("次: 置き換える区画が選ばれていません。"
+                    "「比較・置き換え」タブの「推奨を選び直す」か、"
+                    "表のチェックを付けてください")
         else:
-            text = "次: 右で置き換え前／後を確認して、5. 合成を保存"
+            text = ("次: 右の「置き換え前／後」と起動チェックを確認して、"
+                    "4. 合成を保存")
             nxt = self.build_btn
         self.next_step.setText(text)
+        done = {
+            self.diagnose_btn: self.diagnosis is not None,
+            self.extract_btn: bool(self.extracted_candidates) or (
+                bool(official)
+                and Path(official).suffix.lower() in (".bin", ".rom")),
+            self.analyze_btn: self.analysis is not None,
+            self.build_btn: bool(self.output_path),
+        }
         for btn in self.workflow_buttons:
-            btn.setStyleSheet(
-                "QPushButton { border: 2px solid palette(highlight);"
-                " font-weight: bold; }" if btn is nxt else "")
+            symbol = "▶ " if btn is nxt else ("✓ " if done.get(btn) else "")
+            btn.setText(
+                f"{symbol}{self._step_numbers[btn]}. {self._step_labels[btn]}")
+            if btn is nxt:
+                btn.setStyleSheet(
+                    "QPushButton { border: 2px solid palette(highlight);"
+                    " font-weight: bold; }")
+            elif done.get(btn):
+                btn.setStyleSheet(
+                    "QPushButton { border: 1px solid #2e7d32;"
+                    " color: #2e7d32; }")
+            else:
+                btn.setStyleSheet("")
         # Enable only what can actually run now.
         if not running:
             self.diagnose_btn.setEnabled(bool(dump))
             self.extract_btn.setEnabled(bool(official))
             self.analyze_btn.setEnabled(bool(dump and official))
-            self.apply_rec_btn.setEnabled(
-                bool(self.analysis and self.analysis.synthesizable))
+            can_edit = bool(self.analysis and self.analysis.synthesizable)
+            self.apply_rec_btn.setEnabled(can_edit)
+            self.clear_rec_btn.setEnabled(can_edit)
 
     # ------------------------------------------------------------- diagnose
     def on_diagnose(self) -> None:
@@ -1146,12 +1707,17 @@ class MainWindow(QMainWindow):
         self.say(f"診断レポート: {report}")
         self._refresh_tree()
         self._schedule_preview()
+        self.center_tabs.setTabEnabled(0, True)
+        if self.analysis is None:
+            self.center_tabs.setCurrentIndex(0)
+        self._update_tab_titles()
         self._update_next_step()
         if self.diag_table.rowCount():
             self.diag_table.selectRow(0)
         else:
             self.detail.setPlainText(
                 "表示する所見はない（情報(i)を表示すると通った検査も出る）")
+        self._schedule_auto_analyze()
 
     def _fill_findings(self) -> None:
         if not self.diagnosis:
@@ -1178,6 +1744,7 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, f)
                 self.diag_table.setItem(row, col, item)
         self.diag_table.setSortingEnabled(True)
+        self._update_tab_titles()
 
     def on_finding_selected(self) -> None:
         items = self.diag_table.selectedItems()
@@ -1277,6 +1844,9 @@ class MainWindow(QMainWindow):
 
     def _analyzed(self, a: bb.Analysis) -> None:
         self.analysis = a
+        self.output_path = None
+        self._analysis_key = self._source_key(a.dump_path, a.official_path)
+        self._auto_analysis_key = self._analysis_key
         self.file_info.setText(
             f"{Path(a.dump_path).name}  {bb.fmt_size(a.dump_size)}  "
             f"SHA-256 {a.dump_sha256}")
@@ -1297,15 +1867,25 @@ class MainWindow(QMainWindow):
             items.append({"name": s.name.strip(), "offset": s.dump_offset,
                           "size": s.size, "state": state})
         self.region_map.set_items(items)
-        self.seg_table.setVisible(True)
-        self.prot_table.setVisible(True)
+        self._invalidate_preview()
         self.detail.setPlainText(
-            "区画の行を選ぶと詳細を表示する。"
-            "置き換え前／後は右側で確認できる")
+            "推奨区間を自動で選択しました。「比較・置き換え」タブで行を選ぶと"
+            "詳細とその番地の差分を表示します。置き換え前／後は右側、"
+            "16進の差分は右端で確認できます")
         self._fill_segments()
+        self.center_tabs.setTabEnabled(1, True)
+        self.center_tabs.setTabEnabled(2, True)
+        self.center_tabs.setCurrentIndex(1)
         self.apply_rec_btn.setEnabled(a.synthesizable)
+        self.clear_rec_btn.setEnabled(a.synthesizable)
+        if a.synthesizable:
+            chosen = [s for s in a.segments if s.replace]
+            self.say(f"推奨区間を自動選択した: {len(chosen)}件を置き換え、"
+                     f"{len(a.segments) - len(chosen)}件を保持"
+                     "（表のチェックで変更できます）")
         self._refresh_tree()
         self._update_build_state()
+        self._update_next_step()
 
     def _fill_segments(self) -> None:
         a = self.analysis
@@ -1323,102 +1903,135 @@ class MainWindow(QMainWindow):
         self.seg_table.setSortingEnabled(False)
         self.seg_table.setRowCount(len(a.segments))
         for row, s in enumerate(a.segments):
-            # Safety default: keep everything until the user chooses.
-            s.replace = False
+            # Auto-select the recommended replacement ranges as soon as
+            # analysis finishes (identity/NVRAM kept, code replaced).
+            s.replace = bool(s.recommend_replace
+                             and s.official_offset is not None)
             check = QTableWidgetItem()
-            check.setCheckState(Qt.CheckState.Unchecked)
+            check.setData(Qt.ItemDataRole.UserRole, s)
+            check.setCheckState(Qt.CheckState.Checked if s.replace
+                                else Qt.CheckState.Unchecked)
             has_children = s.kind == "region" and any(
                 c.kind in ("fv", "gap") and s.dump_offset <= c.dump_offset
                 < s.dump_offset + s.size for c in a.segments)
             if has_children:
                 check.setFlags(check.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-                check.setToolTip("子の区画の選択を表示するだけ。合成は子の選択で決まる")
-            if s.official_offset is None:
+                check.setToolTip("子行のチェックから自動で決まる。"
+                                 "置き換えは子行で選ぶ")
+            elif s.official_offset is None:
                 check.setFlags(check.flags() & ~Qt.ItemFlag.ItemIsEnabled)
                 check.setToolTip("公式側に対応する区画が無いので置き換えられない")
+            elif s.note:
+                check.setToolTip(s.note)
             self.seg_table.setItem(row, 0, check)
             values = [s.name, f"0x{s.dump_offset:08x}", bb.fmt_size(s.size),
                       "-" if s.diff_ratio is None else f"{s.diff_ratio:.2%}",
                       s.recommendation, "保護" if s.protected else ""]
             for col, v in enumerate(values, start=1):
                 item = QTableWidgetItem(v)
+                item.setData(Qt.ItemDataRole.UserRole, s)
                 if col == 2:
                     item.setFont(QFont("monospace"))
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight
                                           | Qt.AlignmentFlag.AlignVCenter)
+                if s.note and col in (5, 6):
+                    item.setToolTip(s.note)
                 self.seg_table.setItem(row, col, item)
         self.seg_table.setSortingEnabled(True)
         self.prot_table.setSortingEnabled(False)
         self.prot_table.setRowCount(len(a.protected))
         for row, p in enumerate(a.protected):
             check = QTableWidgetItem()
+            check.setData(Qt.ItemDataRole.UserRole, p)
             check.setCheckState(Qt.CheckState.Checked if p.enabled
                                 else Qt.CheckState.Unchecked)
+            if p.note:
+                check.setToolTip(p.note)
             self.prot_table.setItem(row, 0, check)
             for col, v in enumerate(
                     [p.kind, f"0x{p.offset:08x}", f"{p.size} B",
                      p.confidence, p.preview], start=1):
                 item = QTableWidgetItem(v)
+                item.setData(Qt.ItemDataRole.UserRole, p)
                 if col == 2:
                     item.setFont(QFont("monospace"))
+                if p.note and col == 5:
+                    item.setToolTip(p.note)
                 self.prot_table.setItem(row, col, item)
         self.prot_table.setSortingEnabled(True)
+        # Filling rebuilt the rows: re-read check states into the
+        # analysis objects and refresh the tab counts.
+        self._selected_replacements()
+        self._update_tab_titles()
 
     def on_apply_recommendations(self) -> None:
         a = self.analysis
         if not a:
             return
-        # Recompute recommended defaults from analysis segment flags:
-        # recommendation text carries 残す/置き換える wording.
+        was_filling = self._filling
         self._filling = True
         try:
-            for row, s in enumerate(a.segments):
-                want = s.official_offset is not None and (
-                    "置き換え" in s.recommendation and "残す" not in s.recommendation)
-                item = self.seg_table.item(row, 0)
-                if item and item.flags() & Qt.ItemFlag.ItemIsEnabled:
-                    item.setCheckState(Qt.CheckState.Checked if want
-                                       else Qt.CheckState.Unchecked)
+            for _row, s, item in self._segment_rows():
+                if not (item.flags() & Qt.ItemFlag.ItemIsEnabled):
+                    continue
+                want = (s.official_offset is not None
+                        and s.recommend_replace)
+                item.setCheckState(Qt.CheckState.Checked if want
+                                   else Qt.CheckState.Unchecked)
         finally:
-            self._filling = False
+            self._filling = was_filling
         self._update_build_state()
+        self.say("推奨区間を選び直した。チェックを確認して「4. 合成を保存」へ")
+
+    def on_clear_recommendations(self) -> None:
+        if not self.analysis:
+            return
+        was_filling = self._filling
+        self._filling = True
+        try:
+            for _row, _s, item in self._segment_rows():
+                if item.flags() & Qt.ItemFlag.ItemIsEnabled:
+                    item.setCheckState(Qt.CheckState.Unchecked)
+        finally:
+            self._filling = was_filling
+        self._update_build_state()
+        self.say("すべての区画を「残す」にした（ダンプのまま）")
 
     def _selected_replacements(self) -> list[bb.Segment]:
         a = self.analysis
         if not a:
             return []
-        chosen = []
-        for row, s in enumerate(a.segments):
-            item = self.seg_table.item(row, 0)
-            has_children = s.kind == "region" and any(
-                c.kind in ("fv", "gap") and s.dump_offset <= c.dump_offset
-                < s.dump_offset + s.size for c in a.segments)
-            if has_children:
-                children = [c for c in a.segments if c.kind in ("fv", "gap")
-                            and s.dump_offset <= c.dump_offset
-                            < s.dump_offset + s.size]
-                # child replace flags are read below; display from table
-                states = []
-                for c in children:
-                    crow = a.segments.index(c)
-                    citem = self.seg_table.item(crow, 0)
-                    states.append(bool(citem) and
-                                  citem.checkState() == Qt.CheckState.Checked)
-                s.replace = False
-                if item:
-                    item.setCheckState(
-                        Qt.CheckState.Checked if all(states) else
+        rows = self._segment_rows()
+        checked = {id(seg): item.checkState() == Qt.CheckState.Checked
+                   for _row, seg, item in rows}
+        fv_children = [c for c in a.segments if c.kind in ("fv", "gap")]
+        was_filling = self._filling
+        self._filling = True
+        try:
+            for _row, seg, item in rows:
+                has_children = seg.kind == "region" and any(
+                    seg.dump_offset <= c.dump_offset
+                    < seg.dump_offset + seg.size for c in fv_children)
+                if has_children:
+                    children = [c for c in fv_children
+                                if seg.dump_offset <= c.dump_offset
+                                < seg.dump_offset + seg.size]
+                    states = [checked.get(id(c), False) for c in children]
+                    seg.replace = False
+                    want = (
+                        Qt.CheckState.Checked if states and all(states) else
                         Qt.CheckState.PartiallyChecked if any(states) else
                         Qt.CheckState.Unchecked)
-                continue
-            s.replace = bool(item) and \
-                item.checkState() == Qt.CheckState.Checked
-            if s.replace:
-                chosen.append(s)
-        for row, p in enumerate(a.protected):
-            item = self.prot_table.item(row, 0)
-            p.enabled = bool(item) and \
-                item.checkState() == Qt.CheckState.Checked
+                    if item.checkState() != want:
+                        item.setCheckState(want)
+                else:
+                    seg.replace = checked.get(id(seg), False)
+            for _row, prot, item in self._protected_rows():
+                prot.enabled = item.checkState() == Qt.CheckState.Checked
+        finally:
+            self._filling = was_filling
+        chosen = [seg for _row, seg, _item in rows if seg.replace]
+        chosen.sort(key=lambda s: s.dump_offset)
         return chosen
 
     def _update_build_state(self) -> None:
@@ -1435,13 +2048,14 @@ class MainWindow(QMainWindow):
             self.build_reason.setText(
                 "合成ファイルを保存できない理由: 公式ファイルの配置を"
                 "証明できていない（推測では合成しない）")
+            self._update_next_step()
             return
         chosen = self._selected_replacements()
         if not chosen:
             self.build_btn.setEnabled(False)
             self.build_reason.setText(
                 "合成ファイルを保存できない理由: 置き換える区画が"
-                "選ばれていない（初期値は全て「残す」）")
+                "選ばれていない（解析直後は推奨区間が自動選択されます）")
             self._update_next_step()
             return
         self.build_btn.setEnabled(True)
@@ -1457,6 +2071,12 @@ class MainWindow(QMainWindow):
         if not a:
             return
         chosen = self._selected_replacements()
+        try:
+            preview_out, _checks = bb.build_output_bytes(a)
+            boot_checks = dg.verify_bootability(preview_out)
+        except ValueError as e:
+            QMessageBox.critical(self, "合成できない", str(e))
+            return
         risky = [s.name.strip() for s in chosen
                  if s.protected and s.kind == "region"]
         off_prot = [p.kind for p in a.protected if not p.enabled]
@@ -1474,10 +2094,18 @@ class MainWindow(QMainWindow):
         if risky or off_prot:
             lines.append("個体情報（シリアル/キー/MAC/ME設定）が"
                          "消える可能性がある。")
+        lines.append("")
+        lines.extend(self._boot_check_lines(boot_checks))
+        if any(c.level == "bad" for c in boot_checks):
+            lines.append("")
+            lines.append("✕ 起動チェックに失敗があります。このまま保存しますか？")
         dialog = QDialog(self)
         dialog.setWindowTitle("保存前の確認")
         dlg_layout = QVBoxLayout(dialog)
-        dlg_layout.addWidget(QLabel("\n".join(lines)))
+        dialog_label = QLabel("\n".join(lines))
+        dialog_label.setFont(QFont("monospace", 9))
+        dialog_label.setWordWrap(True)
+        dlg_layout.addWidget(dialog_label)
         row = QHBoxLayout()
         ok_btn = QPushButton("合成ファイルを保存")
         cancel_btn = QPushButton("やめる")
@@ -1514,16 +2142,36 @@ class MainWindow(QMainWindow):
         # Re-read the output and verify its hash before reporting.
         data = Path(built.output_path).read_bytes()
         digest = bb.sha256(data)
+        boot_checks = dg.verify_bootability(data)
         self.say(f"出力: {built.output_path} ({bb.fmt_size(len(data))})")
         self.say(f"SHA-256: {digest}")
         for c in built.checks:
             self.say(f"- {c}")
+        for line in self._boot_check_lines(boot_checks):
+            self.say(line)
+        # Persist the boot checks in the report so the saved evidence
+        # covers the actual written bytes, not only the preview.
+        try:
+            report_path = Path(built.report_path)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["boot_checks"] = {
+                "checks": [{"level": c.level, "title": c.title,
+                            "detail": c.detail} for c in boot_checks],
+                "note": "構造チェックのみ。実際の起動はヒューズ・ME・"
+                        "ハード側でも決まる",
+            }
+            report_path.write_text(json.dumps(report, ensure_ascii=False,
+                                              indent=2), encoding="utf-8")
+        except (OSError, ValueError):
+            pass
         dialog = QDialog(self)
         dialog.setWindowTitle("保存完了")
         dlg_layout = QVBoxLayout(dialog)
+        summary = "\n".join(self._boot_check_lines(boot_checks))
         dlg_layout.addWidget(QLabel(
             f"{built.output_path}\n{bb.fmt_size(len(data))}\n"
-            f"SHA-256: {digest}\nレポート: {built.report_path}"))
+            f"SHA-256: {digest}\nレポート: {built.report_path}\n\n"
+            f"{summary}"))
         row = QHBoxLayout()
         copy_btn = QPushButton("SHA-256をコピー")
         copy_btn.clicked.connect(
@@ -1534,6 +2182,17 @@ class MainWindow(QMainWindow):
         row.addWidget(close_btn)
         dlg_layout.addLayout(row)
         dialog.exec()
+
+    def closeEvent(self, event) -> None:
+        # Let background jobs finish (or stop them) so Qt does not
+        # destroy a running QThread when the window closes.
+        for worker in (self.worker, self.tools_worker):
+            if worker is not None and worker.isRunning():
+                worker.cancel_event.set()
+                worker.wait(3000)
+        if self._preview_job is not None and self._preview_job.isRunning():
+            self._preview_job.wait(3000)
+        super().closeEvent(event)
 
 
 def main() -> int:

@@ -254,3 +254,35 @@ def test_destroyed_descriptor_signature_is_major(tmp_path):
     assert {r.name for r in d.regions} >= {"Descriptor", "ME/CSME", "BIOS"}
     assert next(r for r in d.regions
                 if r.name == "Descriptor").status == "署名異常"
+
+
+def test_corrupt_fv_length_is_major(tmp_path):
+    # 06_fv_header case: one byte in the FV length breaks scan_fvs, so
+    # the FV vanishes from the list; diagnostics must still flag it.
+    img = healthy()
+    img[0x700000 + 32] ^= 0x01  # FV length no longer a multiple of 8
+    d = run(tmp_path, img)
+    assert any(f.severity == "重大" and "FVヘッダが壊れている" in f.title
+               for f in d.findings), dg.format_diagnosis(d)
+    checks = dg.verify_bootability(bytes(img))
+    assert any(c.level == "bad" and "FVヘッダ破損" in c.title for c in checks)
+
+
+def test_zeroed_ffs_header_detected(tmp_path):
+    img = healthy()
+    ffs = 0x700000 + 0x48
+    img[ffs:ffs + 24] = b"\x00" * 24
+    d = run(tmp_path, img)
+    assert any(f.severity == "重大" and "FFSファイルヘッダ" in f.title
+               for f in d.findings), dg.format_diagnosis(d)
+    checks = dg.verify_bootability(bytes(img))
+    assert any(c.level == "bad" and "FFS" in c.title for c in checks)
+
+
+def test_verify_bootability_healthy_and_tampered():
+    checks = dg.verify_bootability(bytes(healthy()))
+    assert not any(c.level == "bad" for c in checks), checks
+    img = bytearray(healthy())
+    img[0x700000 + 52] ^= 0xFF  # FV header checksum
+    checks = dg.verify_bootability(bytes(img))
+    assert any(c.level == "bad" and "FVヘッダ" in c.title for c in checks)
