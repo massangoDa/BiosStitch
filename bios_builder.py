@@ -551,9 +551,13 @@ class BuildResult:
     uefiextract: str
 
 
-def synthesize(analysis: Analysis, output_path: str | Path,
-               uefiextract_path: str | None = None,
-               cancel_event=None, progress=None) -> BuildResult:
+def build_output_bytes(analysis: Analysis) -> tuple[bytes, list[str]]:
+    """Compute the synthesized image in memory (no file written).
+
+    The GUI right panel uses this for the before/after preview, so the
+    previewed SHA-256 and changed ranges are exactly what synthesize()
+    would save -- not an estimate from diff ratios.
+    """
     if not analysis.synthesizable:
         raise ValueError(f"合成不可: {analysis.classification}。"
                          "配置が証明できていないファイルは書き込まない")
@@ -611,7 +615,35 @@ def synthesize(analysis: Analysis, output_path: str | Path,
                       ("維持" if out[0x10:0x14] == IFD_SIGNATURE else "消失（異常）"))
     checks.append(f"出力内FV: {len(scan_fvs(bytes(out)))}個"
                   f"（ダンプ {len(analysis.dump_fvs)}個 / 公式 {len(analysis.official_fvs)}個）")
+    return bytes(out), checks
 
+
+def changed_ranges(before: bytes, after: bytes,
+                   block: int = 0x1000) -> list[tuple[int, int]]:
+    """Merged [start, end) ranges that differ, at block granularity.
+
+    Block granularity keeps this O(blocks) with C-speed slice compares
+    instead of a per-byte Python loop over a 16 MiB image, which is
+    what the GUI needs on every checkbox toggle.
+    """
+    ranges: list[tuple[int, int]] = []
+    n = min(len(before), len(after))
+    for start in range(0, n, block):
+        end = min(start + block, n)
+        if before[start:end] != after[start:end]:
+            if ranges and ranges[-1][1] == start:
+                ranges[-1] = (ranges[-1][0], end)
+            else:
+                ranges.append((start, end))
+    if len(before) != len(after):
+        ranges.append((n, max(len(before), len(after))))
+    return ranges
+
+
+def synthesize(analysis: Analysis, output_path: str | Path,
+               uefiextract_path: str | None = None,
+               cancel_event=None, progress=None) -> BuildResult:
+    out, checks = build_output_bytes(analysis)
     output_path = Path(output_path)
     if output_path.resolve() in (Path(analysis.dump_path).resolve(),
                                  Path(analysis.official_path).resolve()):

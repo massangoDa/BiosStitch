@@ -158,3 +158,23 @@ def test_container_needs_extraction(tmp_path):
     a = bb.analyze(dump, off)
     assert "展開が必要" in a.classification
     assert not a.synthesizable
+
+
+def test_preview_matches_synthesize(tmp_path):
+    # The GUI before/after preview must be the exact bytes synthesize
+    # saves, not an estimate.
+    dump = write(tmp_path, "dump.bin", DUMP)
+    official = write(tmp_path, "official.bin", OFFICIAL_BIOS)
+    a = bb.analyze(dump, official)
+    for seg in a.segments:
+        seg.replace = seg.recommendation.startswith("置き換え") or \
+            "置き換え候補" in seg.recommendation
+    preview, _checks = bb.build_output_bytes(a)
+    out = tmp_path / "out.bin"
+    built = bb.synthesize(a, out)
+    assert preview == out.read_bytes()
+    assert bb.sha256(preview) == built.sha256
+    ranges = bb.changed_ranges(DUMP, preview)
+    assert ranges and all(0 <= s < e <= len(DUMP) for s, e in ranges)
+    # Protected identity bytes survive in the preview too.
+    assert b"ABC1234" in preview

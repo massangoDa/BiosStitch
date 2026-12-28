@@ -9,6 +9,7 @@ synthesis defaults to keeping every segment.
 """
 from __future__ import annotations
 
+import operator
 import sys
 import threading
 import time
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
     QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
-    QVBoxLayout, QWidget,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import bios_builder as bb
@@ -95,7 +96,7 @@ class RegionMap(QWidget):
     def _layout(self) -> list[tuple[int, int]]:
         width = max(self.width() - 16, 100)
         total = sum(max(i["size"], 1) for i in self.items) or 1
-        min_w = 56
+        min_w = 72
         widths = [max(min_w, int(width * i["size"] / total))
                   for i in self.items]
         scale = width / max(sum(widths), 1)
@@ -155,11 +156,14 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("BiosStitch — BIOS診断・比較・合成")
-        self.resize(1180, 820)
-        self.setMinimumWidth(1000)
+        self.resize(1460, 860)
+        self.setMinimumWidth(1080)
         self.analysis: bb.Analysis | None = None
         self.diagnosis: dg.Diagnosis | None = None
         self.worker: Worker | None = None
+        self.extracted_candidates: list[Path] = []
+        self.output_path: str | None = None
+        self._filling = False
 
         root = QWidget()
         layout = QVBoxLayout(root)
@@ -179,25 +183,58 @@ class MainWindow(QMainWindow):
         tools_row.addWidget(self.tools_retry_btn)
         layout.addLayout(tools_row)
 
-        self.dump_edit = self._file_row(
-            layout, "ダンプ", "BIOSダンプ (*.bin *.rom);;すべて (*)",
+        # Three panes: left = file tree, center = the existing
+        # conclusion / region map / tables, right = before/after
+        # replacement preview plus the selected item's evidence.
+        main_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # ---- left: file tree ----
+        left = QWidget()
+        left.setMinimumWidth(260)
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(6)
+        files_title = QLabel("ファイル")
+        files_title.setFont(QFont("", -1, QFont.Weight.Bold))
+        left_layout.addWidget(files_title)
+        self.file_tree = QTreeWidget()
+        self.file_tree.setHeaderLabels(["ファイル / 区画", "サイズ"])
+        self.file_tree.setColumnWidth(0, 210)
+        self.file_tree.itemClicked.connect(self.on_tree_clicked)
+        self.file_tree.itemDoubleClicked.connect(self.on_tree_double_clicked)
+        left_layout.addWidget(self.file_tree, stretch=1)
+        self.dump_edit = self._path_field(
+            left_layout, "ダンプ",
             "チップから読み出した元ファイル。読み取り専用で扱う")
-        self.second_edit = self._file_row(
-            layout, "2回目ダンプ（任意）", "BIOSダンプ (*.bin *.rom);;すべて (*)",
-            "同じチップを2回読んだファイル。SHA-256が一致すれば読み出しは安定")
-        self.official_edit = self._file_row(
-            layout, "公式ファイル（任意）",
-            "公式ファイル (*.rcv *.exe *.bin *.rom *.cap);;すべて (*)",
+        self.official_edit = self._path_field(
+            left_layout, "公式ファイル（任意）",
             "メーカー配布のBIOS。診断の比較と合成の置き換え元になる")
+        for edit in (self.dump_edit, self.official_edit):
+            edit.textChanged.connect(lambda _t: (self._refresh_tree(),
+                                                 self._schedule_preview()))
+        open_row = QHBoxLayout()
+        open_dump_btn = QPushButton("ダンプを開く")
+        open_dump_btn.clicked.connect(lambda: self._pick(
+            self.dump_edit, "BIOSダンプ (*.bin *.rom);;すべて (*)"))
+        open_official_btn = QPushButton("公式ファイルを開く")
+        open_official_btn.clicked.connect(lambda: self._pick(
+            self.official_edit,
+            "公式ファイル (*.rcv *.exe *.bin *.rom *.cap);;すべて (*)"))
+        open_row.addWidget(open_dump_btn)
+        open_row.addWidget(open_official_btn)
+        left_layout.addLayout(open_row)
+        self.extract_btn = QPushButton("公式ファイルを展開する")
+        self.extract_btn.clicked.connect(self.on_extract)
+        left_layout.addWidget(self.extract_btn)
         self.detail_box = QGroupBox("詳細設定（外部ツールのパス上書き）")
         self.detail_box.setCheckable(True)
         self.detail_box.setChecked(False)
         detail_layout = QVBoxLayout(self.detail_box)
-        self.biosutil_edit = self._file_row(
-            detail_layout, "BIOSUtilities main.py", "Python (*.py);;すべて (*)",
+        self.biosutil_edit = self._path_field(
+            detail_layout, "BIOSUtilities main.py",
             "通常は tools/ に自動取得した固定版を使う")
-        self.uefiextract_edit = self._file_row(
-            detail_layout, "UEFIExtract", "すべて (*)",
+        self.uefiextract_edit = self._path_field(
+            detail_layout, "UEFIExtract",
             "通常は tools/ に自動取得した固定版を使う")
         def _toggle_detail(on):
             for edit in (self.biosutil_edit, self.uefiextract_edit):
@@ -206,11 +243,17 @@ class MainWindow(QMainWindow):
             self.detail_box.setMaximumHeight(16777215 if on else 30)
         self.detail_box.toggled.connect(_toggle_detail)
         _toggle_detail(False)
-        layout.addWidget(self.detail_box)
+        left_layout.addWidget(self.detail_box)
+        main_splitter.addWidget(left)
 
+        # ---- center: as before ----
+        center = QWidget()
+        center.setMinimumWidth(520)
+        center_layout = QVBoxLayout(center)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+        center_layout.setSpacing(8)
         buttons = QHBoxLayout()
         self.diagnose_btn = QPushButton("診断する")
-        self.extract_btn = QPushButton("公式ファイルを展開する")
         self.analyze_btn = QPushButton("比較・解析する")
         self.apply_rec_btn = QPushButton("推奨を適用")
         self.apply_rec_btn.setEnabled(False)
@@ -220,25 +263,25 @@ class MainWindow(QMainWindow):
         self.cancel_btn.setEnabled(False)
         for btn, slot in (
                 (self.diagnose_btn, self.on_diagnose),
-                (self.extract_btn, self.on_extract),
                 (self.analyze_btn, self.on_analyze),
                 (self.apply_rec_btn, self.on_apply_recommendations),
                 (self.build_btn, self.on_build),
                 (self.cancel_btn, self.on_cancel)):
             btn.clicked.connect(slot)
             buttons.addWidget(btn)
-        layout.addLayout(buttons)
+        center_layout.addLayout(buttons)
 
         self.build_reason = QLabel("合成ファイルを保存できない理由: まだ比較・解析していない")
-        layout.addWidget(self.build_reason)
+        self.build_reason.setWordWrap(True)
+        center_layout.addWidget(self.build_reason)
 
         self.job_status = QLabel("")
         self.job_status.setVisible(False)
-        layout.addWidget(self.job_status)
+        center_layout.addWidget(self.job_status)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setVisible(False)
-        layout.addWidget(self.progress)
+        center_layout.addWidget(self.progress)
         self._job_label = ""
         self._job_started = 0.0
         self._job_timer = QTimer(self)
@@ -251,37 +294,28 @@ class MainWindow(QMainWindow):
         font.setBold(True)
         font.setPointSize(font.pointSize() + 2)
         self.conclusion.setFont(font)
-        layout.addWidget(self.conclusion)
+        center_layout.addWidget(self.conclusion)
 
         self.region_map = RegionMap()
         self.region_map.selected.connect(self.on_map_selected)
-        layout.addWidget(self.region_map)
+        center_layout.addWidget(self.region_map)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
         self.show_info = QCheckBox("情報(i)も表示する")
         self.show_info.toggled.connect(lambda _v: self._fill_findings())
-        left_layout.addWidget(self.show_info)
+        center_layout.addWidget(self.show_info)
         self.diag_table = self._table(
             ["状態", "検査名", "番地", "詳細", "次の一手"])
         self.diag_table.itemSelectionChanged.connect(self.on_finding_selected)
-        left_layout.addWidget(self.diag_table, stretch=1)
+        center_layout.addWidget(self.diag_table, stretch=1)
         self.seg_table = self._table(
             ["置き換える", "区画", "番地", "サイズ", "差分", "推奨", "保護"])
-        self.seg_table.itemChanged.connect(lambda _i: self._update_build_state())
-        left_layout.addWidget(self.seg_table, stretch=1)
+        self.seg_table.itemChanged.connect(self._on_selection_changed)
+        self.seg_table.itemSelectionChanged.connect(self.on_segment_selected)
+        center_layout.addWidget(self.seg_table, stretch=1)
         self.prot_table = self._table(
             ["保護する", "種類", "番地", "サイズ", "確度", "プレビュー"])
-        left_layout.addWidget(self.prot_table, stretch=1)
-        splitter.addWidget(left)
-
-        self.detail = QTextEdit(readOnly=True)
-        self.detail.setPlainText("項目を選ぶと、判定・番地・根拠・次の一手を表示する")
-        splitter.addWidget(self.detail)
-        splitter.setSizes([760, 380])
-        layout.addWidget(splitter, stretch=1)
+        self.prot_table.itemChanged.connect(self._on_selection_changed)
+        center_layout.addWidget(self.prot_table, stretch=1)
 
         self.log_box = QGroupBox("ログ")
         self.log_box.setCheckable(True)
@@ -292,9 +326,45 @@ class MainWindow(QMainWindow):
         log_layout.addWidget(self.log)
         self.log_box.toggled.connect(self.log.setVisible)
         self.log.setVisible(False)
-        layout.addWidget(self.log_box)
+        center_layout.addWidget(self.log_box)
+        main_splitter.addWidget(center)
+
+        # ---- right: before/after + evidence ----
+        right = QWidget()
+        right.setMinimumWidth(300)
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(6)
+        preview_title = QLabel("置き換え前／後")
+        preview_title.setFont(QFont("", -1, QFont.Weight.Bold))
+        right_layout.addWidget(preview_title)
+        self.preview = QTextEdit(readOnly=True)
+        self.preview.setFont(QFont("monospace", 9))
+        right_layout.addWidget(self.preview, stretch=3)
+        detail_title = QLabel("選択項目の詳細")
+        detail_title.setFont(QFont("", -1, QFont.Weight.Bold))
+        right_layout.addWidget(detail_title)
+        self.detail = QTextEdit(readOnly=True)
+        self.detail.setPlainText(
+            "左のツリー、区画マップ、表の項目を選ぶと、"
+            "判定・番地・根拠・次の一手を表示する")
+        right_layout.addWidget(self.detail, stretch=2)
+        main_splitter.addWidget(right)
+
+        main_splitter.setSizes([300, 780, 360])
+        main_splitter.setStretchFactor(0, 0)
+        main_splitter.setStretchFactor(1, 1)
+        main_splitter.setStretchFactor(2, 0)
+        layout.addWidget(main_splitter, stretch=1)
+
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(200)
+        self._preview_timer.timeout.connect(self._refresh_preview)
 
         self.setCentralWidget(root)
+        self._refresh_tree()
+        self._refresh_preview()
         self._start_tools_setup()
 
     # ------------------------------------------------------------- tools
@@ -333,20 +403,14 @@ class MainWindow(QMainWindow):
         self._start_tools_setup()
 
     # ------------------------------------------------------------- helpers
-    def _file_row(self, layout, label, filt, tooltip) -> QLineEdit:
-        row = QHBoxLayout()
+    def _path_field(self, layout, label, tooltip) -> QLineEdit:
         name = QLabel(label)
-        name.setMinimumWidth(190)
         name.setToolTip(tooltip)
         edit = QLineEdit()
         edit.setToolTip(tooltip)
-        btn = QPushButton("開く")
-        btn.clicked.connect(lambda: self._pick(edit, filt))
-        row.addWidget(name)
-        row.addWidget(edit, stretch=1)
-        row.addWidget(btn)
-        layout.addLayout(row)
-        edit.row_widgets = [name, edit, btn]
+        layout.addWidget(name)
+        layout.addWidget(edit)
+        edit.row_widgets = [name, edit]
         return edit
 
     def _pick(self, edit: QLineEdit, filt: str) -> None:
@@ -418,6 +482,252 @@ class MainWindow(QMainWindow):
             self.job_status.setText("中止中…（子プロセスを終了させている）")
             self.say("中止を要求した")
 
+
+    # ------------------------------------------------------------- file tree
+    def _tree_node(self, parent, text, size="", data=None, tooltip="",
+                   bold=False):
+        item = QTreeWidgetItem(parent, [text, size])
+        if data is not None:
+            item.setData(0, Qt.ItemDataRole.UserRole, data)
+        if tooltip:
+            item.setToolTip(0, tooltip)
+        if bold:
+            item.setFont(0, QFont("", -1, QFont.Weight.Bold))
+        return item
+
+    @staticmethod
+    def _file_size_text(path_text: str) -> str:
+        try:
+            return bb.fmt_size(Path(path_text).stat().st_size)
+        except OSError:
+            return ""
+
+    def _refresh_tree(self) -> None:
+        """Left pane: dump / official / output as a file tree.
+
+        Regions (and FVs under BIOS) hang under their file once
+        diagnosis or analysis has run; extracted candidates hang
+        under the official file and can be clicked to select them.
+        """
+        if not hasattr(self, "file_tree"):
+            return
+        tree = self.file_tree
+        tree.clear()
+        dump_text = self.dump_edit.text().strip()
+        official_text = self.official_edit.text().strip()
+
+        dump_root = self._tree_node(tree, "ダンプ", bold=True)
+        if dump_text:
+            self._tree_node(dump_root, Path(dump_text).name,
+                            self._file_size_text(dump_text),
+                            data=("dump", dump_text), tooltip=dump_text)
+        else:
+            self._tree_node(dump_root, "未選択（ダブルクリックで開く）",
+                            data=("dump", ""))
+        regions = []
+        if self.analysis:
+            regions = [(r.name, r.base, r.size)
+                       for r in self.analysis.dump_regions]
+        elif self.diagnosis:
+            regions = [(r.name, r.offset, r.size)
+                       for r in self.diagnosis.regions]
+        for name, offset, size in regions:
+            node = self._tree_node(
+                dump_root, f"{name}  0x{offset:08x}", bb.fmt_size(size),
+                data=("region", name, offset, size))
+            if name == "BIOS" and self.analysis:
+                for fv in self.analysis.dump_fvs:
+                    if offset <= fv.offset < offset + size:
+                        self._tree_node(
+                            node, f"FV 0x{fv.offset:08x} {fv.guid[:8]}…",
+                            bb.fmt_size(fv.size),
+                            data=("region", "FV", fv.offset, fv.size),
+                            tooltip=fv.guid)
+        dump_root.setExpanded(True)
+
+        official_root = self._tree_node(tree, "公式ファイル", bold=True)
+        if official_text:
+            self._tree_node(official_root, Path(official_text).name,
+                            self._file_size_text(official_text),
+                            data=("official", official_text),
+                            tooltip=official_text)
+        else:
+            self._tree_node(official_root, "未選択（ダブルクリックで開く）",
+                            data=("official", ""))
+        if self.extracted_candidates:
+            cand_root = self._tree_node(official_root, "展開候補",
+                                        bold=True)
+            for cand in self.extracted_candidates:
+                mark = "● " if str(cand) == official_text else ""
+                self._tree_node(
+                    cand_root, mark + cand.name,
+                    self._file_size_text(str(cand)),
+                    data=("candidate", str(cand)), tooltip=str(cand))
+            cand_root.setExpanded(True)
+        if self.analysis:
+            for r in self.analysis.official_regions:
+                self._tree_node(
+                    official_root, f"{r.name}  0x{r.base:08x}",
+                    bb.fmt_size(r.size),
+                    data=("official-region", r.name, r.base, r.size))
+        official_root.setExpanded(True)
+
+        if self.output_path:
+            output_root = self._tree_node(tree, "出力", bold=True)
+            self._tree_node(output_root, Path(self.output_path).name,
+                            self._file_size_text(self.output_path),
+                            data=("output", self.output_path),
+                            tooltip=self.output_path)
+            output_root.setExpanded(True)
+
+    def on_tree_clicked(self, item, _col) -> None:
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if not data:
+            return
+        kind = data[0]
+        if kind == "candidate":
+            self.official_edit.setText(data[1])
+            self.say(f"公式ファイルを展開候補から選んだ: {Path(data[1]).name}")
+        elif kind == "region":
+            _kind, name, offset, size = data
+            for idx, m in enumerate(self.region_map.items):
+                if m["offset"] == offset and m["size"] == size:
+                    self.region_map.current = idx
+                    self.region_map.update()
+                    self.on_map_selected(idx)
+                    return
+            self.detail.setPlainText(
+                f"区画: {name}\n番地: 0x{offset:08x} から {bb.fmt_size(size)}")
+        elif kind in ("dump", "official", "output") and data[1]:
+            self.detail.setPlainText(
+                f"{Path(data[1]).name}\n{data[1]}\n"
+                f"サイズ: {self._file_size_text(data[1]) or '不明'}")
+        elif kind == "official-region":
+            _kind, name, offset, size = data
+            self.detail.setPlainText(
+                f"公式側の区画: {name}\n"
+                f"公式ファイル内番地: 0x{offset:08x} から {bb.fmt_size(size)}")
+
+    def on_tree_double_clicked(self, item, _col) -> None:
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if not data:
+            return
+        if data[0] == "dump":
+            self._pick(self.dump_edit, "BIOSダンプ (*.bin *.rom);;すべて (*)")
+        elif data[0] in ("official", "candidate"):
+            if data[0] == "candidate":
+                self.official_edit.setText(data[1])
+            else:
+                self._pick(self.official_edit,
+                           "公式ファイル (*.rcv *.exe *.bin *.rom *.cap);;すべて (*)")
+
+    # ------------------------------------------------------------- preview
+    def _on_selection_changed(self, _item) -> None:
+        if self._filling:
+            return
+        self._update_build_state()
+
+    def _schedule_preview(self) -> None:
+        if hasattr(self, "_preview_timer"):
+            self._preview_timer.start()
+
+    def on_segment_selected(self) -> None:
+        if not self.analysis:
+            return
+        rows = {i.row() for i in self.seg_table.selectedItems()}
+        if not rows:
+            return
+        seg = self.analysis.segments[min(rows)]
+        self.detail.setPlainText(
+            f"区画: {seg.name.strip()}\n"
+            f"番地: 0x{seg.dump_offset:08x} から {bb.fmt_size(seg.size)}\n"
+            f"公式側: {'対応なし' if seg.official_offset is None else f'0x{seg.official_offset:08x}'}\n"
+            f"差分: {'-' if seg.diff_ratio is None else f'{seg.diff_ratio:.2%}'}\n"
+            f"推奨: {seg.recommendation}\n"
+            f"保護: {'あり' if seg.protected else 'なし'}\n"
+            f"備考: {seg.note or '（なし）'}")
+
+    def _refresh_preview(self) -> None:
+        """Right pane: what the image looks like before vs after.
+
+        After-analysis this computes the exact output bytes in memory
+        (same code path as saving), so the SHA-256 and changed ranges
+        shown are the real ones for the current checkbox selection.
+        """
+        if not hasattr(self, "preview"):
+            return
+        dump_text = self.dump_edit.text().strip()
+        official_text = self.official_edit.text().strip()
+        lines: list[str] = []
+        a = self.analysis
+        if a is None:
+            lines.append("【置き換え前】")
+            lines.append(f"ダンプ: {Path(dump_text).name if dump_text else '未選択'}"
+                         + (f"  {self._file_size_text(dump_text)}" if dump_text else ""))
+            if self.diagnosis:
+                lines.append(f"診断: {self.diagnosis.verdict}")
+                lines.append(f"SHA-256: {self.diagnosis.sha256}")
+            lines.append("")
+            lines.append("【置き換え後】")
+            lines.append(f"公式: {Path(official_text).name if official_text else '未選択'}"
+                         + (f"  {self._file_size_text(official_text)}" if official_text else ""))
+            lines.append("比較・解析すると、置き換え後の"
+                         "SHA-256と変化範囲をここに表示する")
+            self.preview.setPlainText("\n".join(lines))
+            return
+
+        chosen = self._selected_replacements()
+        lines.append("【置き換え前】")
+        lines.append(f"ダンプ: {Path(a.dump_path).name}  {bb.fmt_size(a.dump_size)}")
+        lines.append(f"SHA-256: {a.dump_sha256}")
+        lines.append(f"公式: {Path(a.official_path).name}  {bb.fmt_size(a.official_size)}")
+        lines.append(f"判定: {a.classification}（確度{a.confidence}）")
+        lines.append("")
+        lines.append("【置き換え後（予定）】")
+        if not a.synthesizable:
+            lines.append("✕ 合成できない（配置を証明できていない）")
+            self.preview.setPlainText("\n".join(lines))
+            return
+        if chosen:
+            lines.append(f"置き換える区画 {len(chosen)}件:")
+            for seg in chosen:
+                lines.append(f"  0x{seg.dump_offset:08x} {bb.fmt_size(seg.size)}"
+                             f"  {seg.name.strip().lstrip(chr(0x2514)).strip()}")
+        else:
+            lines.append("置き換える区画なし（ダンプのまま）")
+        kept_prot = [p for p in a.protected if p.enabled]
+        off_prot = [p for p in a.protected if not p.enabled]
+        lines.append(f"保護復元: {len(kept_prot)}件"
+                     + (f" / ✕ 保護を外した範囲 {len(off_prot)}件: "
+                        + ", ".join(p.kind for p in off_prot) if off_prot else ""))
+        risky = [s.name.strip() for s in chosen
+                 if s.protected and s.kind == "region"]
+        if risky:
+            lines.append(f"✕ 保護区画を置き換える: {', '.join(risky)}")
+        try:
+            out, _checks = bb.build_output_bytes(a)
+            dump_bytes = Path(a.dump_path).read_bytes()
+        except (OSError, ValueError, AssertionError) as e:
+            lines.append(f"✕ プレビューできない: {e}")
+            self.preview.setPlainText("\n".join(lines))
+            return
+        changed = sum(map(operator.ne, dump_bytes, out))
+        ranges = bb.changed_ranges(dump_bytes, out)
+        lines.append(f"出力サイズ: {bb.fmt_size(len(out))}（ダンプと同じ）")
+        lines.append(f"変化するバイト: {changed:,} B"
+                     f"（{changed / max(len(out), 1):.2%}）")
+        lines.append(f"SHA-256: {bb.sha256(out)}")
+        if self.output_path:
+            lines.append(f"保存済み: {self.output_path}")
+        if ranges:
+            lines.append("変化範囲（4KiB単位）:")
+            for start, end in ranges[:12]:
+                lines.append(f"  0x{start:08x} - 0x{end:08x}"
+                             f"  {bb.fmt_size(end - start)}")
+            if len(ranges) > 12:
+                lines.append(f"  …他{len(ranges) - 12}範囲")
+        self.preview.setPlainText("\n".join(lines))
+
     # ------------------------------------------------------------- diagnose
     def on_diagnose(self) -> None:
         dump = self.dump_edit.text().strip()
@@ -425,10 +735,9 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "未選択",
                                 "ダンプが選ばれていない。先にダンプを開いてください")
             return
-        second = self.second_edit.text().strip() or None
         official = self.official_edit.text().strip() or None
         self._run(lambda _cancel, _progress: dg.diagnose(
-                      dump, second_path=second, official_path=official),
+                      dump, official_path=official),
                   self._diagnosed, label="診断中")
 
     def _diagnosed(self, d: dg.Diagnosis) -> None:
@@ -470,6 +779,8 @@ class MainWindow(QMainWindow):
         report = Path(d.path + ".diagnosis.json")
         report.write_text(dg.diagnosis_to_json(d), encoding="utf-8")
         self.say(f"診断レポート: {report}")
+        self._refresh_tree()
+        self._schedule_preview()
 
     def _fill_findings(self) -> None:
         if not self.diagnosis:
@@ -569,6 +880,7 @@ class MainWindow(QMainWindow):
             region_sizes = [r.size for r in bb.parse_ifd(data)]
         ranked = sorted(files, key=lambda p: bb.score_extracted_candidate(
             p, dump_size, region_sizes), reverse=True)
+        self.extracted_candidates = ranked
         for p in ranked:
             self.say(f"展開候補: {p} ({bb.fmt_size(p.stat().st_size)})")
         self.official_edit.setText(str(ranked[0]))
@@ -610,11 +922,22 @@ class MainWindow(QMainWindow):
         self.region_map.set_items(items)
         self._fill_segments()
         self.apply_rec_btn.setEnabled(a.synthesizable)
+        self._refresh_tree()
         self._update_build_state()
 
     def _fill_segments(self) -> None:
         a = self.analysis
         assert a is not None
+        # Item changes while filling must not read back half-filled
+        # tables (that would clear protected flags before their
+        # table exists).
+        self._filling = True
+        try:
+            self._fill_segments_inner(a)
+        finally:
+            self._filling = False
+
+    def _fill_segments_inner(self, a) -> None:
         self.seg_table.setSortingEnabled(False)
         self.seg_table.setRowCount(len(a.segments))
         for row, s in enumerate(a.segments):
@@ -665,13 +988,17 @@ class MainWindow(QMainWindow):
             return
         # Recompute recommended defaults from analysis segment flags:
         # recommendation text carries 残す/置き換える wording.
-        for row, s in enumerate(a.segments):
-            want = s.official_offset is not None and (
-                "置き換え" in s.recommendation and "残す" not in s.recommendation)
-            item = self.seg_table.item(row, 0)
-            if item and item.flags() & Qt.ItemFlag.ItemIsEnabled:
-                item.setCheckState(Qt.CheckState.Checked if want
-                                   else Qt.CheckState.Unchecked)
+        self._filling = True
+        try:
+            for row, s in enumerate(a.segments):
+                want = s.official_offset is not None and (
+                    "置き換え" in s.recommendation and "残す" not in s.recommendation)
+                item = self.seg_table.item(row, 0)
+                if item and item.flags() & Qt.ItemFlag.ItemIsEnabled:
+                    item.setCheckState(Qt.CheckState.Checked if want
+                                       else Qt.CheckState.Unchecked)
+        finally:
+            self._filling = False
         self._update_build_state()
 
     def _selected_replacements(self) -> list[bb.Segment]:
@@ -713,6 +1040,7 @@ class MainWindow(QMainWindow):
         return chosen
 
     def _update_build_state(self) -> None:
+        self._schedule_preview()
         a = self.analysis
         if not a:
             self.build_btn.setEnabled(False)
@@ -795,6 +1123,9 @@ class MainWindow(QMainWindow):
                   self._built, label="合成中")
 
     def _built(self, built: bb.BuildResult) -> None:
+        self.output_path = built.output_path
+        self._refresh_tree()
+        self._schedule_preview()
         # Re-read the output and verify its hash before reporting.
         data = Path(built.output_path).read_bytes()
         digest = bb.sha256(data)
