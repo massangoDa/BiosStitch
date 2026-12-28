@@ -9,6 +9,7 @@ synthesis defaults to keeping every segment.
 """
 from __future__ import annotations
 
+import html
 import operator
 import sys
 import threading
@@ -19,13 +20,15 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QFileDialog, QGroupBox, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGroupBox,
+    QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
     QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import bios_builder as bb
+import content_inspector as ci
 import diagnostics as dg
 import tools_setup
 
@@ -156,8 +159,8 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("BiosStitch — BIOS診断・比較・合成")
-        self.resize(1460, 860)
-        self.setMinimumWidth(1080)
+        self.resize(1680, 880)
+        self.setMinimumWidth(1280)
         self.analysis: bb.Analysis | None = None
         self.diagnosis: dg.Diagnosis | None = None
         self.worker: Worker | None = None
@@ -165,6 +168,12 @@ class MainWindow(QMainWindow):
         self.output_path: str | None = None
         self._filling = False
         self._auto_diag_key = None
+        self.inspector_address: int | None = None
+        self.inspector_title = ""
+        self._preview_bytes: bytes | None = None
+        self._preview_ranges: list[tuple[int, int]] = []
+        self._dump_cache: tuple[str, bytes] | None = None
+        self._protected_cache: tuple[str, list] | None = None
 
         root = QWidget()
         layout = QVBoxLayout(root)
@@ -332,6 +341,8 @@ class MainWindow(QMainWindow):
         self.prot_table = self._table(
             ["保護する", "種類", "番地", "サイズ", "確度", "プレビュー"])
         self.prot_table.itemChanged.connect(self._on_selection_changed)
+        self.prot_table.itemSelectionChanged.connect(
+            self.on_protected_selected)
         self.prot_table.setVisible(False)
         center_layout.addWidget(self.prot_table, stretch=1)
 
@@ -356,7 +367,7 @@ class MainWindow(QMainWindow):
 
         # ---- right: before/after + evidence ----
         right = QWidget()
-        right.setMinimumWidth(300)
+        right.setMinimumWidth(280)
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(6)
@@ -376,10 +387,58 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(self.detail, stretch=2)
         main_splitter.addWidget(right)
 
-        main_splitter.setSizes([300, 780, 360])
+        # ---- far right: address inspector (content + hex diff) ----
+        inspector = QWidget()
+        inspector.setMinimumWidth(340)
+        inspector_layout = QVBoxLayout(inspector)
+        inspector_layout.setContentsMargins(0, 0, 0, 0)
+        inspector_layout.setSpacing(6)
+        inspector_title = QLabel("アドレス詳細 / 差分")
+        inspector_title.setFont(QFont("", -1, QFont.Weight.Bold))
+        inspector_layout.addWidget(inspector_title)
+        addr_row = QHBoxLayout()
+        self.inspector_addr_edit = QLineEdit()
+        self.inspector_addr_edit.setPlaceholderText("0x00700000")
+        self.inspector_addr_edit.setFont(QFont("monospace"))
+        self.inspector_addr_edit.returnPressed.connect(
+            self.on_inspector_go)
+        addr_row.addWidget(self.inspector_addr_edit, stretch=1)
+        go_btn = QPushButton("表示")
+        go_btn.clicked.connect(self.on_inspector_go)
+        addr_row.addWidget(go_btn)
+        self.inspector_context = QComboBox()
+        for label, size in (("前後256B", 256), ("前後1KiB", 1024),
+                            ("前後4KiB", 4096), ("前後16KiB", 16384)):
+            self.inspector_context.addItem(label, size)
+        self.inspector_context.setCurrentIndex(2)
+        self.inspector_context.currentIndexChanged.connect(
+            lambda _i: self._refresh_inspector())
+        addr_row.addWidget(self.inspector_context)
+        inspector_layout.addLayout(addr_row)
+        diff_row = QHBoxLayout()
+        self.prev_diff_btn = QPushButton("◀ 前の差分")
+        self.prev_diff_btn.clicked.connect(lambda: self._jump_diff(-1))
+        self.next_diff_btn = QPushButton("次の差分 ▶")
+        self.next_diff_btn.clicked.connect(lambda: self._jump_diff(1))
+        diff_row.addWidget(self.prev_diff_btn)
+        diff_row.addWidget(self.next_diff_btn)
+        inspector_layout.addLayout(diff_row)
+        self.inspector_info = QTextEdit(readOnly=True)
+        self.inspector_info.setPlainText(
+            "区画・所見・比較表の行を押すと、その番地の前後の内容と、"
+            "置き換えでどう変わるかをここに表示する")
+        inspector_layout.addWidget(self.inspector_info, stretch=2)
+        self.inspector_hex = QTextEdit(readOnly=True)
+        self.inspector_hex.setFont(QFont("monospace", 8))
+        self.inspector_hex.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        inspector_layout.addWidget(self.inspector_hex, stretch=3)
+        main_splitter.addWidget(inspector)
+
+        main_splitter.setSizes([280, 700, 320, 420])
         main_splitter.setStretchFactor(0, 0)
         main_splitter.setStretchFactor(1, 1)
         main_splitter.setStretchFactor(2, 0)
+        main_splitter.setStretchFactor(3, 0)
         layout.addWidget(main_splitter, stretch=1)
 
         self._preview_timer = QTimer(self)
@@ -666,6 +725,8 @@ class MainWindow(QMainWindow):
         if not rows:
             return
         seg = self.analysis.segments[min(rows)]
+        self.set_inspector(self._first_diff_in(seg.dump_offset, seg.size),
+                           f"区画 {seg.name.strip()}")
         self.detail.setPlainText(
             f"区画: {seg.name.strip()}\n"
             f"番地: 0x{seg.dump_offset:08x} から {bb.fmt_size(seg.size)}\n"
@@ -689,6 +750,8 @@ class MainWindow(QMainWindow):
         lines: list[str] = []
         a = self.analysis
         if a is None:
+            self._preview_bytes = None
+            self._preview_ranges = []
             lines.append("【置き換え前】")
             lines.append(f"ダンプ: {Path(dump_text).name if dump_text else '未選択'}"
                          + (f"  {self._file_size_text(dump_text)}" if dump_text else ""))
@@ -741,6 +804,8 @@ class MainWindow(QMainWindow):
             return
         changed = sum(map(operator.ne, dump_bytes, out))
         ranges = bb.changed_ranges(dump_bytes, out)
+        self._preview_bytes = out
+        self._preview_ranges = ranges
         lines.append(f"出力サイズ: {bb.fmt_size(len(out))}（ダンプと同じ）")
         lines.append(f"変化するバイト: {changed:,} B"
                      f"（{changed / max(len(out), 1):.2%}）")
@@ -748,14 +813,175 @@ class MainWindow(QMainWindow):
         if self.output_path:
             lines.append(f"保存済み: {self.output_path}")
         if ranges:
-            lines.append("変化範囲（4KiB単位）:")
+            lines.append("変化範囲（4KiB単位、右端で前後の差分へ移動できる）:")
             for start, end in ranges[:12]:
                 lines.append(f"  0x{start:08x} - 0x{end:08x}"
                              f"  {bb.fmt_size(end - start)}")
             if len(ranges) > 12:
                 lines.append(f"  …他{len(ranges) - 12}範囲")
         self.preview.setPlainText("\n".join(lines))
+        self._refresh_inspector()
 
+
+
+    # ------------------------------------------------------------- inspector
+    def set_inspector(self, offset: int, title: str = "") -> None:
+        self.inspector_address = offset
+        self.inspector_title = title
+        self.inspector_addr_edit.setText(f"0x{offset:08x}")
+        self._refresh_inspector()
+
+    def on_inspector_go(self) -> None:
+        text = self.inspector_addr_edit.text().strip()
+        try:
+            offset = int(text, 0)
+        except ValueError:
+            QMessageBox.warning(self, "番地が読めない",
+                                "0x00700000 のような16進数で入れてください")
+            return
+        self.set_inspector(offset, "指定番地")
+
+    def _first_diff_in(self, start: int, size: int) -> int:
+        """First changed address inside a segment, else its start.
+
+        Clicking a segment should land where it actually changes,
+        not at a possibly identical head (e.g. Descriptor at 0x0
+        while the broken signature is at 0x10).
+        """
+        for range_start, range_end in self._preview_ranges:
+            if range_start < start + size and range_end > start:
+                return max(range_start, start)
+        return start
+
+    def _jump_diff(self, direction: int) -> None:
+        if not self._preview_ranges:
+            return
+        current = self.inspector_address or 0
+        if direction > 0:
+            targets = [start for start, _end in self._preview_ranges
+                       if start > current]
+            target = targets[0] if targets else self._preview_ranges[0][0]
+        else:
+            targets = [start for start, _end in self._preview_ranges
+                       if start < current]
+            target = targets[-1] if targets else self._preview_ranges[-1][0]
+        self.set_inspector(target, "差分範囲")
+
+    def _dump_bytes(self) -> bytes | None:
+        path = (self.analysis.dump_path if self.analysis else
+                self.diagnosis.path if self.diagnosis else
+                self.dump_edit.text().strip())
+        if not path:
+            return None
+        if self._dump_cache and self._dump_cache[0] == path:
+            return self._dump_cache[1]
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            return None
+        self._dump_cache = (path, data)
+        return data
+
+    def _inspector_regions_fvs_protected(self, data: bytes):
+        if self.analysis:
+            return (self.analysis.dump_regions, self.analysis.dump_fvs,
+                    self.analysis.protected)
+        regions = bb.parse_ifd(data) or bb.descriptor_regions(data)[0]
+        fvs = bb.scan_fvs(data)
+        key = bb.sha256(data)
+        if not self._protected_cache or self._protected_cache[0] != key:
+            self._protected_cache = (
+                key, bb.find_protected(data, b"", None, regions, fvs))
+        return regions, fvs, self._protected_cache[1]
+
+    def _refresh_inspector(self) -> None:
+        if not hasattr(self, "inspector_info"):
+            return
+        self.prev_diff_btn.setEnabled(bool(self._preview_ranges))
+        self.next_diff_btn.setEnabled(bool(self._preview_ranges))
+        if self.inspector_address is None:
+            return
+        data = self._dump_bytes()
+        if data is None:
+            self.inspector_info.setPlainText("ダンプが開かれていない")
+            self.inspector_hex.clear()
+            return
+        offset = max(0, min(self.inspector_address, len(data) - 1))
+        context = self.inspector_context.currentData() or 4096
+        start = max(0, (offset - context // 2) & ~0xF)
+        end = min(len(data), start + context)
+        start = max(0, end - context)
+        after = self._preview_bytes
+        regions, fvs, protected = self._inspector_regions_fvs_protected(data)
+        lines = []
+        if self.inspector_title:
+            lines.append(self.inspector_title)
+        lines += ci.describe_address(
+            data, offset, regions=regions, fvs=fvs, protected=protected,
+            after=after, window=(start, end))
+        self.inspector_info.setPlainText("\n".join(lines))
+        self.inspector_hex.setHtml(self._hex_diff_html(
+            data, after, start, end, offset, protected))
+
+    def _hex_diff_html(self, before: bytes, after: bytes | None,
+                       start: int, end: int, focus: int,
+                       protected: list) -> str:
+        """Two lines per 16 bytes: before, then after (→).
+
+        Changed bytes are highlighted; protected identity bytes are
+        masked as ** so serials/keys never reach the screen.
+        """
+        dark = self.palette().window().color().lightness() < 128
+        changed_bg = "#7A1F1F" if dark else "#FFD7D7"
+        focus_bg = "#5A4A00" if dark else "#FFF3B0"
+        masked = [(p.offset, p.offset + p.size) for p in protected]
+
+        def is_masked(pos: int) -> bool:
+            return any(a <= pos < b for a, b in masked)
+
+        def row(data: bytes, pos: int, other: bytes | None) -> str:
+            cells, ascii_cells = [], []
+            for i in range(16):
+                p = pos + i
+                if p >= end:
+                    cells.append("  ")
+                    ascii_cells.append(" ")
+                    continue
+                if is_masked(p):
+                    text, ch = "**", "*"
+                else:
+                    text = f"{data[p]:02x}"
+                    ch = chr(data[p]) if 0x20 <= data[p] < 0x7F else "."
+                changed = other is not None and data[p] != other[p]
+                if p == focus:
+                    text = (f'<span style="background:{focus_bg}">'
+                            f"{text}</span>")
+                elif changed:
+                    text = (f'<span style="background:{changed_bg}">'
+                            f"{text}</span>")
+                cells.append(text)
+                ascii_cells.append(html.escape(ch))
+            return " ".join(cells) + "  |" + "".join(ascii_cells) + "|"
+
+        out = []
+        for pos in range(start, end, 16):
+            out.append(f"0x{pos:08x}  " + row(before, pos, after))
+            if after is not None:
+                out.append("          → " + row(after, pos, before))
+        return "<pre>" + "\n".join(out) + "</pre>"
+
+    def on_protected_selected(self) -> None:
+        if not self.analysis:
+            return
+        rows = {i.row() for i in self.prot_table.selectedItems()}
+        if not rows:
+            return
+        p = self.analysis.protected[min(rows)]
+        self.detail.setPlainText(
+            f"保護範囲: {p.kind}\n番地: 0x{p.offset:08x} から {p.size} B\n"
+            f"確度: {p.confidence}\nプレビュー: {p.preview}\n"
+            f"備考: {p.note or '（なし）'}")
+        self.set_inspector(p.offset, f"保護範囲 {p.kind}")
 
     # ------------------------------------------------------------- workflow
     def on_copy_log(self) -> None:
@@ -808,6 +1034,14 @@ class MainWindow(QMainWindow):
         self.prot_table.setVisible(False)
         self.apply_rec_btn.setEnabled(False)
         self.detail.setPlainText("診断が終わると、ここに根拠を表示する")
+        self.inspector_address = None
+        self._preview_bytes = None
+        self._preview_ranges = []
+        self._dump_cache = None
+        self.inspector_info.setPlainText(
+            "区画・所見・比較表の行を押すと、その番地の前後の内容と、"
+            "置き換えでどう変わるかをここに表示する")
+        self.inspector_hex.clear()
         self._refresh_tree()
         self._schedule_preview()
 
@@ -953,6 +1187,8 @@ class MainWindow(QMainWindow):
         if f is None:
             return
         state = SEVERITY_STATE[f.severity]
+        if f.offset is not None:
+            self.set_inspector(f.offset, f"{f.area}: {f.title}")
         self.detail.setPlainText(
             f"{state_text(state)}\n"
             f"検査名: {f.area}: {f.title}\n"
@@ -964,6 +1200,8 @@ class MainWindow(QMainWindow):
         if idx >= len(self.region_map.items):
             return
         item = self.region_map.items[idx]
+        self.set_inspector(self._first_diff_in(item["offset"], item["size"]),
+                           f"区画 {item['name']}")
         text = (f"{state_text(item['state'])}\n区画: {item['name']}\n"
                 f"番地: 0x{item['offset']:08x} から {bb.fmt_size(item['size'])}\n")
         if self.diagnosis:
