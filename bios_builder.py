@@ -329,6 +329,15 @@ def find_protected(dump: bytes, official: bytes,
                 d_off = pos + official_delta
                 if 0 <= d_off and d_off + len(ph) <= len(dump):
                     dump_slice = dump[d_off:d_off + len(ph)]
+                    # Code-FV placeholders are false positives: restoring
+                    # dump bytes there breaks signatures/hashes.
+                    in_code_fv = any(
+                        fv.offset <= d_off < fv.end
+                        and KNOWN_FV_GUIDS.get(fv.guid) != "NVRAM"
+                        for fv in dump_fvs)
+                    if in_code_fv:
+                        pos += len(ph)
+                        continue
                     if dump_slice != ph and dump_slice.strip(b"\x00\xff "):
                         preview = dump_slice.split(b"\x00")[0][:24]
                         try:
@@ -491,6 +500,36 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
                 replace=not identity, protected=identity, kind="fv",
                 note="保持するとregion置き換え後にこのFVだけダンプへ戻す"))
 
+    # Gap children: BIOS-region bytes outside any FV (boot block, FIT,
+    # padding). They are selectable children like FVs, so the parent
+    # BIOS row never decides anything by itself.
+    if bios_region and official_delta is not None and a.synthesizable:
+        covered = sorted(
+            (max(fv.offset, bios_region.base), min(fv.end, bios_region.end))
+            for fv in a.dump_fvs
+            if bios_region.base <= fv.offset < bios_region.end)
+        cursor = bios_region.base
+        gaps = []
+        for start, end in covered:
+            if start > cursor:
+                gaps.append((cursor, start))
+            cursor = max(cursor, end)
+        if cursor < bios_region.end:
+            gaps.append((cursor, bios_region.end))
+        for start, end in gaps:
+            o_off = start - official_delta
+            if o_off < 0 or o_off + (end - start) > len(official):
+                continue
+            a.segments.append(Segment(
+                name="  └ BIOS regionのFV以外（ブートブロック等）",
+                dump_offset=start, size=end - start,
+                official_offset=o_off,
+                diff_ratio=diff_ratio(dump[start:end],
+                                      official[o_off:o_off + end - start]),
+                ff_ratio=ff_ratio(official[o_off:o_off + end - start]),
+                recommendation="置き換え候補（起動コードを含む）",
+                replace=True, protected=False, kind="gap",
+                note="FVに属さないBIOS region部分"))
     a.segments.sort(key=lambda s: (s.dump_offset, 0 if s.kind == "region" else 1))
     return a
 
@@ -519,15 +558,33 @@ def synthesize(analysis: Analysis, output_path: str | Path,
     out = bytearray(dump)
     checks: list[str] = []
 
-    # 1) region / slice replacements, 2) FV keeps, 3) protected ranges.
+    # Children decide: when FV sub-rows exist inside a region, the
+    # parent region row is display-only and never replaces by itself.
+    fv_children = [seg for seg in analysis.segments
+                   if seg.kind in ("fv", "gap")]
+    def has_children(seg):
+        return any(seg.dump_offset <= c.dump_offset < seg.dump_offset + seg.size
+                   for c in fv_children)
     for seg in analysis.segments:
-        if seg.kind in ("region", "slice") and seg.replace \
-                and seg.official_offset is not None:
+        # Parent with FV children: base layer follows the children.
+        # If any child is replaced, non-FV parts (boot block etc.) come
+        # from official, then kept children are restored below.
+        child_replaced = any(
+            c.replace and seg.dump_offset <= c.dump_offset
+            < seg.dump_offset + seg.size for c in fv_children)
+        if seg.kind in ("region", "slice") and seg.official_offset is not None \
+                and (child_replaced if has_children(seg) else seg.replace):
             out[seg.dump_offset:seg.dump_offset + seg.size] = \
                 official[seg.official_offset:seg.official_offset + seg.size]
             checks.append(f"置換: {seg.name} {hex(seg.dump_offset)}+{fmt_size(seg.size)}")
-    for seg in analysis.segments:
-        if seg.kind == "fv" and not seg.replace:
+    for seg in fv_children:
+        if seg.official_offset is None:
+            continue
+        if seg.replace:
+            out[seg.dump_offset:seg.dump_offset + seg.size] = \
+                official[seg.official_offset:seg.official_offset + seg.size]
+            checks.append(f"置換(FV): {seg.name.strip()} {hex(seg.dump_offset)}")
+        else:
             out[seg.dump_offset:seg.dump_offset + seg.size] = \
                 dump[seg.dump_offset:seg.dump_offset + seg.size]
             checks.append(f"保持(FV): {seg.name.strip()} {hex(seg.dump_offset)}")
@@ -585,6 +642,10 @@ def synthesize(analysis: Analysis, output_path: str | Path,
 def find_uefiextract(explicit: str | None = None) -> str | None:
     if explicit:
         return explicit if Path(explicit).exists() or shutil.which(explicit) else None
+    import tools_setup
+    bundled = tools_setup.uefiextract_path()
+    if bundled.exists():
+        return str(bundled)
     for name in ("UEFIExtract", "uefiextract", "UEFIExtract.exe"):
         hit = shutil.which(name)
         if hit:
@@ -617,6 +678,10 @@ def run_uefiextract(image: Path, explicit: str | None = None) -> str:
 def find_biosutilities(explicit: str | None = None) -> str | None:
     if explicit:
         return explicit if Path(explicit).exists() or shutil.which(explicit) else None
+    import tools_setup
+    bundled = tools_setup.biosutilities_main()
+    if bundled.exists():
+        return str(bundled)
     for cand in (Path.home() / "BIOSUtilities" / "main.py",
                  Path.home() / "biosutilities" / "main.py"):
         if cand.exists():
@@ -627,16 +692,22 @@ def find_biosutilities(explicit: str | None = None) -> str | None:
 def run_biosutilities(official_path: str | Path, work_dir: str | Path,
                       explicit: str | None = None) -> tuple[list[Path], str]:
     """Extract a vendor container. Returns (extracted files, log text)."""
+    if Path(official_path).suffix.lower() in (".bin", ".rom"):
+        return [Path(official_path)], \
+            "展開済みファイルなので展開しない。そのまま比較に使う"
     tool = find_biosutilities(explicit)
     if not tool:
-        return [], ("BIOSUtilitiesが見つからない。main.pyのパスを指定するか、"
-                    "展開済みの.bin/.romを選んでほしい")
+        return [], ("BIOSUtilitiesがまだ用意できていない。"
+                    "起動時の自動取得が終わるか、再試行してほしい")
     work = Path(work_dir)
     work.mkdir(parents=True, exist_ok=True)
     before = {p for p in work.rglob("*") if p.is_file()}
     if tool.endswith(".py"):
         import sys
-        cmd = [sys.executable, tool, "-o", str(work), str(official_path)]
+        import tools_setup
+        python = str(tools_setup.venv_python()) \
+            if tools_setup.venv_python().exists() else sys.executable
+        cmd = [python, tool, "-o", str(work), str(official_path)]
     else:
         cmd = [tool, "-o", str(work), str(official_path)]
     try:

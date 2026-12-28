@@ -9,3 +9,5 @@ __pycache__/
 *.report.json
 *.report.txt
 *.sha256
+tools/
+.venv/

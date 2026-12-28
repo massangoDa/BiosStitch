@@ -336,6 +336,21 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
     if official_path:
         try:
             analysis = bb.analyze(path, official_path)
+            dump_ver = details.get("identity", {}).get(
+                "bios_version_candidates", "").split(",")[0].strip()
+            official_name = Path(official_path).name
+            m = re.search(r"(\d+\.\d+\.\d+)", official_name)
+            official_ver = m.group(1) if m else ""
+            version_differs = bool(dump_ver and official_ver
+                                   and dump_ver != official_ver)
+            if dump_ver or official_ver:
+                add("情報", "公式比較", None, "版数",
+                    f"ダンプ側 {dump_ver or '不明'} / 公式側 "
+                    f"{official_ver or '不明'}"
+                    + ("（版が違う。差分は破損判定にしない）"
+                       if version_differs else ""), "")
+            details["official_version"] = official_ver
+            details["dump_version"] = dump_ver
             details["official_classification"] = analysis.classification
             for seg in analysis.segments:
                 if seg.official_offset is None or seg.diff_ratio is None:
@@ -348,10 +363,12 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
                 elif seg.kind in ("region", "fv") and seg.diff_ratio > 0.001 \
                         and seg.name.strip() not in ("ME/CSME", "GbE",
                                                      "Descriptor"):
-                    add("注意", "公式比較", seg.dump_offset,
+                    add("情報" if version_differs else "注意",
+                        "公式比較", seg.dump_offset,
                         f"{seg.name.strip()} が公式と違う",
                         f"差分{seg.diff_ratio:.2%}",
-                        "同版の公式なら破損か改変。版数違いなら正常")
+                        "版が違うので差分は想定内" if version_differs else
+                        "同版の公式なら破損か改変")
                 elif seg.diff_ratio <= 0.001:
                     add("情報", "公式比較", seg.dump_offset,
                         f"{seg.name.strip()} は公式とほぼ一致",

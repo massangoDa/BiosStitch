@@ -200,3 +200,38 @@ def test_nvar_walk():
     assert info["valid"] == 1 and info["invalid"] == 1
     assert info["rewritten"] == {"Setup": 2}
     assert not any(f.severity == "重大" for f in findings)
+
+
+def test_tools_hash_mismatch_refused(tmp_path):
+    import tools_setup
+    bad = tmp_path / "bad.zip"
+    bad.write_bytes(b"not the pinned file")
+    try:
+        tools_setup._verify_sha256(bad, "0" * 64)
+        raise AssertionError("hash mismatch must be refused")
+    except ValueError:
+        pass
+    assert not bad.exists()
+
+
+def test_safe_extract_rejects_traversal(tmp_path):
+    import tools_setup
+    import zipfile
+    zpath = tmp_path / "evil.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("../evil.txt", "x")
+    try:
+        tools_setup._safe_extract(zpath, tmp_path / "out")
+        raise AssertionError("traversal must be refused")
+    except ValueError:
+        pass
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_extracted_bin_not_extracted(tmp_path):
+    import bios_builder as bb
+    f = tmp_path / "official.bin"
+    f.write_bytes(b"\xff" * 16)
+    files, log = bb.run_biosutilities(f, tmp_path / "work")
+    assert files == [f]
+    assert "展開しない" in log

@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 import bios_builder as bb
 import diagnostics as dg
+import tools_setup
 
 # state -> (symbol, label, light color, dark color)
 STATES = {
@@ -158,6 +159,15 @@ class MainWindow(QMainWindow):
         self.file_info.setFont(QFont("monospace"))
         layout.addWidget(self.file_info)
 
+        tools_row = QHBoxLayout()
+        self.tools_status = QLabel("外部ツール: 確認中…")
+        self.tools_retry_btn = QPushButton("外部ツールを再試行")
+        self.tools_retry_btn.setVisible(False)
+        self.tools_retry_btn.clicked.connect(self.on_tools_retry)
+        tools_row.addWidget(self.tools_status, stretch=1)
+        tools_row.addWidget(self.tools_retry_btn)
+        layout.addLayout(tools_row)
+
         self.dump_edit = self._file_row(
             layout, "ダンプ", "BIOSダンプ (*.bin *.rom);;すべて (*)",
             "チップから読み出した元ファイル。読み取り専用で扱う")
@@ -168,12 +178,22 @@ class MainWindow(QMainWindow):
             layout, "公式ファイル（任意）",
             "公式ファイル (*.rcv *.exe *.bin *.rom *.cap);;すべて (*)",
             "メーカー配布のBIOS。診断の比較と合成の置き換え元になる")
+        self.detail_box = QGroupBox("詳細設定（外部ツールのパス上書き）")
+        self.detail_box.setCheckable(True)
+        self.detail_box.setChecked(False)
+        detail_layout = QVBoxLayout(self.detail_box)
         self.biosutil_edit = self._file_row(
-            layout, "BIOSUtilities main.py（任意）", "Python (*.py);;すべて (*)",
-            "公式コンテナ(.rcv/.exe)を展開する外部ツール")
+            detail_layout, "BIOSUtilities main.py", "Python (*.py);;すべて (*)",
+            "通常は tools/ に自動取得した固定版を使う")
         self.uefiextract_edit = self._file_row(
-            layout, "UEFIExtract（任意）", "すべて (*)",
-            "合成後の検査に使う外部ツール。Tiano圧縮の展開確認もできる")
+            detail_layout, "UEFIExtract", "すべて (*)",
+            "通常は tools/ に自動取得した固定版を使う")
+        for edit in (self.biosutil_edit, self.uefiextract_edit):
+            edit.setVisible(False)
+        self.detail_box.toggled.connect(
+            lambda on: [e.setVisible(on) for e in
+                        (self.biosutil_edit, self.uefiextract_edit)])
+        layout.addWidget(self.detail_box)
 
         buttons = QHBoxLayout()
         self.diagnose_btn = QPushButton("診断する")
@@ -254,10 +274,39 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.log_box)
 
         self.setCentralWidget(root)
-        if tool := bb.find_biosutilities():
-            self.biosutil_edit.setText(tool)
-        if exe := bb.find_uefiextract():
-            self.uefiextract_edit.setText(exe)
+        self._start_tools_setup()
+
+    # ------------------------------------------------------------- tools
+    def _start_tools_setup(self) -> None:
+        if tools_setup.tools_ready():
+            self.tools_status.setText(
+                f"外部ツール: 準備完了（UEFIExtract "
+                f"{tools_setup.UEFIEXTRACT_VERSION} / BIOSUtilities固定版 / .venv）")
+            return
+        self.tools_status.setText("外部ツール: 取得中…（tools/ と .venv を用意）")
+        self.tools_retry_btn.setVisible(False)
+        self.progress.setVisible(True)
+        worker = Worker(lambda: tools_setup.ensure_tools(
+            progress=lambda msg: self.say(msg)))
+        self.tools_worker = worker
+        worker.done.connect(self._tools_done)
+        worker.failed.connect(self._tools_failed)
+        worker.start()
+
+    def _tools_done(self, _result) -> None:
+        self.progress.setVisible(False)
+        self.tools_status.setText(
+            f"外部ツール: 準備完了（UEFIExtract "
+            f"{tools_setup.UEFIEXTRACT_VERSION} / BIOSUtilities固定版 / .venv）")
+
+    def _tools_failed(self, message: str) -> None:
+        self.progress.setVisible(False)
+        self.tools_status.setText(f"外部ツール: 取得失敗。{message}")
+        self.tools_retry_btn.setVisible(True)
+        self.say(f"外部ツール取得失敗: {message}")
+
+    def on_tools_retry(self) -> None:
+        self._start_tools_setup()
 
     # ------------------------------------------------------------- helpers
     def _file_row(self, layout, label, filt, tooltip) -> QLineEdit:
@@ -517,6 +566,12 @@ class MainWindow(QMainWindow):
             s.replace = False
             check = QTableWidgetItem()
             check.setCheckState(Qt.CheckState.Unchecked)
+            has_children = s.kind == "region" and any(
+                c.kind in ("fv", "gap") and s.dump_offset <= c.dump_offset
+                < s.dump_offset + s.size for c in a.segments)
+            if has_children:
+                check.setFlags(check.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+                check.setToolTip("子の区画の選択を表示するだけ。合成は子の選択で決まる")
             if s.official_offset is None:
                 check.setFlags(check.flags() & ~Qt.ItemFlag.ItemIsEnabled)
                 check.setToolTip("公式側に対応する区画が無いので置き換えられない")
@@ -570,6 +625,27 @@ class MainWindow(QMainWindow):
         chosen = []
         for row, s in enumerate(a.segments):
             item = self.seg_table.item(row, 0)
+            has_children = s.kind == "region" and any(
+                c.kind in ("fv", "gap") and s.dump_offset <= c.dump_offset
+                < s.dump_offset + s.size for c in a.segments)
+            if has_children:
+                children = [c for c in a.segments if c.kind in ("fv", "gap")
+                            and s.dump_offset <= c.dump_offset
+                            < s.dump_offset + s.size]
+                # child replace flags are read below; display from table
+                states = []
+                for c in children:
+                    crow = a.segments.index(c)
+                    citem = self.seg_table.item(crow, 0)
+                    states.append(bool(citem) and
+                                  citem.checkState() == Qt.CheckState.Checked)
+                s.replace = False
+                if item:
+                    item.setCheckState(
+                        Qt.CheckState.Checked if all(states) else
+                        Qt.CheckState.PartiallyChecked if any(states) else
+                        Qt.CheckState.Unchecked)
+                continue
             s.replace = bool(item) and \
                 item.checkState() == Qt.CheckState.Checked
             if s.replace:

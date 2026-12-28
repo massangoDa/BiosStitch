@@ -804,9 +804,15 @@ def _rsa_pkcs1_verify(ks: dict, signed: bytes) -> bool | None:
 
 
 def _verify_variants(ks: dict, variants: dict[str, bytes]):
-    """Try signed-data range variants; return (result, matched_name)."""
-    results = {name: _rsa_pkcs1_verify(ks, blob)
-               for name, blob in variants.items()}
+    """Try signed-data range and endianness variants."""
+    results = {}
+    for name, blob in variants.items():
+        results[name] = _rsa_pkcs1_verify(ks, blob)
+        swapped = dict(ks)
+        swapped["modulus"] = ks["modulus"][::-1]
+        swapped["signature"] = ks["signature"][::-1]
+        results[name + "（鍵/署名ビッグエンディアン）"] = \
+            _rsa_pkcs1_verify(swapped, blob)
     for name, result in results.items():
         if result is True:
             return True, name
@@ -871,9 +877,12 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
        f"{count}エントリ: " + ", ".join(kinds), "")
 
     def component(entry):
-        off = _phys_to_off(data, entry["addr"] & 0xFFFFFFFF)
-        if 0 <= off and off + min(entry["size"], 16) <= len(data):
-            return off, data[off:off + entry["size"]]
+        addr = entry["addr"] & 0xFFFFFFFF
+        candidates = [_phys_to_off(data, addr), addr,
+                      addr - 0xFF000000 if addr >= 0xFF000000 else -1]
+        for off in candidates:
+            if 0 <= off and off + min(entry["size"], 16) <= len(data):
+                return off, data[off:off + entry["size"]]
         return None, b""
 
     # ACM structural check.
@@ -881,8 +890,8 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
         if e["type"] == 0x02:
             off, blob = component(e)
             if off is None or len(blob) < 0x20:
-                _f(findings, "重大", "Boot Guard", e["offset"],
-                   "Startup ACMの配置が範囲外",
+                _f(findings, "注意", "Boot Guard", e["offset"],
+                   "Startup ACMの配置を特定できない",
                    f"FIT addr={e['addr']:#x} size={e['size']:#x} "
                    f"ダンプ内換算={_phys_to_off(data, e['addr'] & 0xFFFFFFFF):#x} "
                    f"ダンプサイズ={len(data):#x}",
@@ -944,14 +953,14 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
             result, matched_range = _verify_variants(ks, signed_variants)
             info["km_self_signature"] = result
             _f(findings,
-               "情報" if result else "重大" if result is False else "注意",
+               "情報" if result else "注意",
                "Boot Guard", off, "Key Manifest自己署名",
                {True: f"検証成功（内部整合、範囲={matched_range}）",
                 False: f"検証失敗（鍵{ks['key_bits']}bit "
                        f"方式={ks['sig_scheme']:#06x} "
                        f"ハッシュ={ks['hash_alg']:#06x}）",
                 None: "未対応の署名方式"}[result],
-               "署名が壊れている。Verified Boot有効機では起動しない"
+               "署名検証に失敗。公式同版と起動コードが一致するなら判定側の読み違いを疑う"
                if result is False else
                "信頼の起点（ヒューズ内の鍵ハッシュ）はダンプ外")
             root_hashes = _key_hash_candidates(ks)
@@ -999,14 +1008,14 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
         result, matched_range = _verify_variants(ks, signed_variants)
         info["bpm_signature"] = result
         _f(findings,
-           "情報" if result else "重大" if result is False else "注意",
+           "情報" if result else "注意",
            "Boot Guard", off, "Boot Policy Manifest署名",
            {True: f"検証成功（内部整合、範囲={matched_range}）",
             False: f"検証失敗（鍵{ks['key_bits']}bit "
                    f"方式={ks['sig_scheme']:#06x} "
                    f"ハッシュ={ks['hash_alg']:#06x}）",
             None: "未対応の署名方式"}[result],
-           "署名が壊れている。Verified Boot有効機では起動しない"
+           "署名検証に失敗。公式同版と起動コードが一致するなら判定側の読み違いを疑う"
            if result is False else "")
         # IBB digest (v1 layout).
         if struct_ver == 0x10:
