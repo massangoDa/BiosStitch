@@ -10,10 +10,12 @@ synthesis defaults to keeping every segment.
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QGroupBox, QHBoxLayout,
@@ -43,24 +45,33 @@ def state_text(state: str) -> str:
 
 
 class Worker(QThread):
-    """Run one job off the UI thread. Cancel is cooperative: it takes
-    effect between jobs, a single analysis call cannot be interrupted."""
+    """Run one job off the UI thread.
+
+    The job receives (cancel_event, progress) where progress(text)
+    is safe to call from the worker thread (it goes through a Qt
+    signal).  External-tool jobs watch cancel_event and kill their
+    child process; pure-Python jobs cannot be interrupted mid-call,
+    so a cancel during one discards its result instead of applying it.
+    """
     done = Signal(object)
     failed = Signal(str)
+    progress = Signal(str)
 
     def __init__(self, fn):
         super().__init__()
         self._fn = fn
-        self.cancelled = False
+        self.cancel_event = threading.Event()
 
     def run(self) -> None:
-        if self.cancelled:
-            self.failed.emit("中止した")
-            return
         try:
-            self.done.emit(self._fn())
+            result = self._fn(self.cancel_event, self.progress.emit)
         except Exception as e:  # noqa: BLE001
             self.failed.emit(str(e))
+            return
+        if self.cancel_event.is_set():
+            self.failed.emit("中止した")
+            return
+        self.done.emit(result)
 
 
 class RegionMap(QWidget):
@@ -188,11 +199,13 @@ class MainWindow(QMainWindow):
         self.uefiextract_edit = self._file_row(
             detail_layout, "UEFIExtract", "すべて (*)",
             "通常は tools/ に自動取得した固定版を使う")
-        for edit in (self.biosutil_edit, self.uefiextract_edit):
-            edit.setVisible(False)
-        self.detail_box.toggled.connect(
-            lambda on: [e.setVisible(on) for e in
-                        (self.biosutil_edit, self.uefiextract_edit)])
+        def _toggle_detail(on):
+            for edit in (self.biosutil_edit, self.uefiextract_edit):
+                for widget in edit.row_widgets:
+                    widget.setVisible(on)
+            self.detail_box.setMaximumHeight(16777215 if on else 30)
+        self.detail_box.toggled.connect(_toggle_detail)
+        _toggle_detail(False)
         layout.addWidget(self.detail_box)
 
         buttons = QHBoxLayout()
@@ -219,10 +232,18 @@ class MainWindow(QMainWindow):
         self.build_reason = QLabel("合成ファイルを保存できない理由: まだ比較・解析していない")
         layout.addWidget(self.build_reason)
 
+        self.job_status = QLabel("")
+        self.job_status.setVisible(False)
+        layout.addWidget(self.job_status)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setVisible(False)
         layout.addWidget(self.progress)
+        self._job_label = ""
+        self._job_started = 0.0
+        self._job_timer = QTimer(self)
+        self._job_timer.setInterval(500)
+        self._job_timer.timeout.connect(self._tick_job_status)
 
         self.conclusion = QLabel("結論: まだ診断していない")
         self.conclusion.setWordWrap(True)
@@ -281,14 +302,16 @@ class MainWindow(QMainWindow):
         if tools_setup.tools_ready():
             self.tools_status.setText(
                 f"外部ツール: 準備完了（UEFIExtract "
-                f"{tools_setup.UEFIEXTRACT_VERSION} / BIOSUtilities固定版 / .venv）")
+                f"{tools_setup.UEFIEXTRACT_VERSION} / BIOSUtilities固定版 / "
+                f"7-Zip {tools_setup.SEVENZIP_VERSION} / .venv）")
             return
         self.tools_status.setText("外部ツール: 取得中…（tools/ と .venv を用意）")
         self.tools_retry_btn.setVisible(False)
         self.progress.setVisible(True)
-        worker = Worker(lambda: tools_setup.ensure_tools(
-            progress=lambda msg: self.say(msg)))
+        worker = Worker(lambda _cancel, progress:
+                        tools_setup.ensure_tools(progress=progress))
         self.tools_worker = worker
+        worker.progress.connect(self.say)
         worker.done.connect(self._tools_done)
         worker.failed.connect(self._tools_failed)
         worker.start()
@@ -297,7 +320,8 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.tools_status.setText(
             f"外部ツール: 準備完了（UEFIExtract "
-            f"{tools_setup.UEFIEXTRACT_VERSION} / BIOSUtilities固定版 / .venv）")
+            f"{tools_setup.UEFIEXTRACT_VERSION} / BIOSUtilities固定版 / "
+                f"7-Zip {tools_setup.SEVENZIP_VERSION} / .venv）")
 
     def _tools_failed(self, message: str) -> None:
         self.progress.setVisible(False)
@@ -322,6 +346,7 @@ class MainWindow(QMainWindow):
         row.addWidget(edit, stretch=1)
         row.addWidget(btn)
         layout.addLayout(row)
+        edit.row_widgets = [name, edit, btn]
         return edit
 
     def _pick(self, edit: QLineEdit, filt: str) -> None:
@@ -344,37 +369,54 @@ class MainWindow(QMainWindow):
     def say(self, text: str) -> None:
         self.log.append(text)
 
-    def _run(self, fn, on_done) -> None:
+    def _tick_job_status(self) -> None:
+        elapsed = int(time.monotonic() - self._job_started)
+        self.job_status.setText(f"{self._job_label}… {elapsed}秒経過"
+                                "（中止ボタンで止められる）")
+
+    def _run(self, fn, on_done, label: str = "実行中") -> None:
+        self._job_label = label
+        self._job_started = time.monotonic()
+        self.job_status.setVisible(True)
+        self._tick_job_status()
+        self._job_timer.start()
         self.progress.setVisible(True)
         self.cancel_btn.setEnabled(True)
         for btn in (self.diagnose_btn, self.extract_btn, self.analyze_btn,
                     self.build_btn):
             btn.setEnabled(False)
         self.worker = Worker(fn)
+        self.worker.progress.connect(self.say)
         self.worker.done.connect(lambda result: self._job_done(on_done, result))
         self.worker.failed.connect(self._job_failed)
         self.worker.start()
 
-    def _job_done(self, on_done, result) -> None:
+    def _job_finished_ui(self) -> None:
+        self._job_timer.stop()
+        self.job_status.setVisible(False)
         self.progress.setVisible(False)
         self.cancel_btn.setEnabled(False)
         for btn in (self.diagnose_btn, self.extract_btn, self.analyze_btn):
             btn.setEnabled(True)
         self._update_build_state()
+
+    def _job_done(self, on_done, result) -> None:
+        self._job_finished_ui()
         on_done(result)
 
     def _job_failed(self, message: str) -> None:
-        self.progress.setVisible(False)
-        self.cancel_btn.setEnabled(False)
-        for btn in (self.diagnose_btn, self.extract_btn, self.analyze_btn):
-            btn.setEnabled(True)
-        self._update_build_state()
+        self._job_finished_ui()
+        if message == "中止した":
+            self.say("中止した")
+            return
         QMessageBox.critical(self, "失敗", message)
 
     def on_cancel(self) -> None:
-        if self.worker:
-            self.worker.cancelled = True
-            self.say("中止を要求した（実行中の解析は終わるまで止まらない）")
+        if self.worker and self.worker.isRunning():
+            self.worker.cancel_event.set()
+            self.cancel_btn.setEnabled(False)
+            self.job_status.setText("中止中…（子プロセスを終了させている）")
+            self.say("中止を要求した")
 
     # ------------------------------------------------------------- diagnose
     def on_diagnose(self) -> None:
@@ -385,9 +427,9 @@ class MainWindow(QMainWindow):
             return
         second = self.second_edit.text().strip() or None
         official = self.official_edit.text().strip() or None
-        self._run(lambda: dg.diagnose(dump, second_path=second,
-                                      official_path=official),
-                  self._diagnosed)
+        self._run(lambda _cancel, _progress: dg.diagnose(
+                      dump, second_path=second, official_path=official),
+                  self._diagnosed, label="診断中")
 
     def _diagnosed(self, d: dg.Diagnosis) -> None:
         self.diagnosis = d
@@ -479,6 +521,8 @@ class MainWindow(QMainWindow):
         if self.diagnosis:
             inside = [f for f in self.diagnosis.findings
                       if f.offset is not None
+                      and (self.show_info.isChecked()
+                           or f.severity != "情報")
                       and item["offset"] <= f.offset < item["offset"] + item["size"]]
             for f in inside:
                 text += (f"\n{state_text(SEVERITY_STATE[f.severity])} "
@@ -495,17 +539,28 @@ class MainWindow(QMainWindow):
                                 "公式ファイルが選ばれていない。先に開いてください")
             return
         work = Path(official).parent / (Path(official).stem + "_extracted")
+        if work.exists() and any(work.rglob("*")):
+            # Never mix a new run into a previous run's leftovers
+            # (a hung v0.5 run may already have extracted files here).
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            work = work.with_name(work.name + "_" + stamp)
         tool = self.biosutil_edit.text().strip() or None
-        self._run(lambda: bb.run_biosutilities(official, work, tool),
-                  self._extracted)
+        self.log_box.setChecked(True)
+        self.say(f"展開先: {work}")
+        self._run(lambda cancel, progress: bb.run_biosutilities(
+                      official, work, tool, cancel_event=cancel,
+                      progress=progress),
+                  self._extracted, label="公式ファイルを展開中")
 
     def _extracted(self, result) -> None:
         files, log = result
         self.say(log)
         if not files:
+            tail = "\n".join(log.splitlines()[-8:])
             QMessageBox.warning(
                 self, "展開できなかった",
-                "ログに対処を書いた。展開済みの.binを直接選んでもよい")
+                f"最後の出力:\n{tail}\n\n"
+                "展開済みの.binを直接選んでもよい")
             return
         dump_size, region_sizes = 0, []
         if self.dump_edit.text().strip():
@@ -528,7 +583,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "未選択",
                                 "ダンプと公式ファイルの両方が必要")
             return
-        self._run(lambda: bb.analyze(dump, official), self._analyzed)
+        self._run(lambda _cancel, _progress: bb.analyze(dump, official),
+                  self._analyzed, label="比較・解析中")
 
     def _analyzed(self, a: bb.Analysis) -> None:
         self.analysis = a
@@ -733,7 +789,10 @@ class MainWindow(QMainWindow):
                 "入力ファイルへの上書きはできない。別の名前で保存してください")
             return
         uefi = self.uefiextract_edit.text().strip() or None
-        self._run(lambda: bb.synthesize(a, output, uefi), self._built)
+        self._run(lambda cancel, progress: bb.synthesize(
+                      a, output, uefi, cancel_event=cancel,
+                      progress=progress),
+                  self._built, label="合成中")
 
     def _built(self, built: bb.BuildResult) -> None:
         # Re-read the output and verify its hash before reporting.

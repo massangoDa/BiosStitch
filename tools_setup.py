@@ -18,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.request
 import zipfile
@@ -64,6 +65,39 @@ def biosutilities_main() -> Path:
     return TOOLS_DIR / "BIOSUtilities" / "main.py"
 
 
+# 7-Zip 26.06, published 2026-11-06 (>2 weeks before pinning).
+# BIOSUtilities shells out to 7-Zip for several container formats and
+# crashes before trying Dell PFS if it is missing, so it is a required
+# tool like the other two, not a system prerequisite.  Windows has no
+# standalone tarball (the extra package is a .7z), so there we rely on
+# a system 7-Zip and say so in the log instead of failing setup.
+SEVENZIP_VERSION = "26.06"
+SEVENZIP_ASSETS = {
+    ("Linux", "x86_64"): (
+        "7z2606-linux-x64.tar.xz",
+        "2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e",
+        "7zzs"),
+    ("Linux", "aarch64"): (
+        "7z2606-linux-arm64.tar.xz",
+        "edcc408aacce77da5223728f2eceb5e9f6dc713b8a9df934ad21e2a7f7560627",
+        "7zzs"),
+    ("Darwin", "arm64"): (
+        "7z2606-mac.tar.xz",
+        "b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd",
+        "7zz"),
+    ("Darwin", "x86_64"): (
+        "7z2606-mac.tar.xz",
+        "b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd",
+        "7zz"),
+}
+SEVENZIP_BASE = "https://github.com/ip7z/7zip/releases/download/26.06/"
+
+
+def sevenzip_path() -> Path:
+    name = "7z.exe" if platform.system() == "Windows" else "7zzs"
+    return TOOLS_DIR / name
+
+
 def venv_python() -> Path:
     if platform.system() == "Windows":
         return VENV_DIR / "Scripts" / "python.exe"
@@ -79,9 +113,13 @@ def _marker() -> dict:
 
 def tools_ready() -> bool:
     m = _marker()
+    sevenzip_ok = (platform.system() == "Windows"
+                   or (sevenzip_path().exists()
+                       and m.get("sevenzip") == SEVENZIP_VERSION))
     return (uefiextract_path().exists()
             and biosutilities_main().exists()
             and venv_python().exists()
+            and sevenzip_ok
             and m.get("uefiextract") == UEFIEXTRACT_VERSION
             and m.get("biosutilities") == BIOSUTILITIES_COMMIT
             and m.get("venv_requirements") == BIOSUTILITIES_COMMIT)
@@ -132,6 +170,24 @@ def _safe_extract(zip_path: Path, dest: Path) -> None:
                 shutil.copyfileobj(src, out)
 
 
+def _extract_tar_member(tar_path: Path, member_name: str, dest: Path) -> None:
+    """Extract exactly one regular file from a .tar.xz, nothing else."""
+    with tarfile.open(tar_path, "r:xz") as tf:
+        member = None
+        for cand in tf.getmembers():
+            if Path(cand.name).name == member_name and cand.isfile():
+                member = cand
+                break
+        if member is None:
+            raise RuntimeError(f"{member_name} がtar内に無い")
+        src = tf.extractfile(member)
+        if src is None:
+            raise RuntimeError(f"{member_name} をtarから読めない")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest, "wb") as out:
+            shutil.copyfileobj(src, out)
+
+
 def ensure_tools(progress=None) -> dict:
     """Fetch/verify tools and .venv. No network when already ready."""
     if tools_ready():
@@ -177,6 +233,19 @@ def ensure_tools(progress=None) -> dict:
             if dest.exists():
                 shutil.rmtree(dest)
             shutil.move(str(roots[0]), str(dest))
+        sevenzip_key = (platform.system(), platform.machine())
+        if sevenzip_key in SEVENZIP_ASSETS and (
+                not sevenzip_path().exists()
+                or _marker().get("sevenzip") != SEVENZIP_VERSION):
+            asset, sha, member = SEVENZIP_ASSETS[sevenzip_key]
+            if progress:
+                progress(f"7-Zip {SEVENZIP_VERSION} を取得中"
+                         "（BIOSUtilitiesの外部依存）")
+            zpath = tmp / asset
+            _download(SEVENZIP_BASE + asset, zpath, progress)
+            _verify_sha256(zpath, sha)
+            _extract_tar_member(zpath, member, sevenzip_path())
+            sevenzip_path().chmod(0o755)
     if not venv_python().exists():
         if progress:
             progress(".venvを作成中")
@@ -198,5 +267,6 @@ def ensure_tools(progress=None) -> dict:
         "uefiextract": UEFIEXTRACT_VERSION,
         "biosutilities": BIOSUTILITIES_COMMIT,
         "venv_requirements": BIOSUTILITIES_COMMIT,
+        "sevenzip": SEVENZIP_VERSION,
     }, indent=2), encoding="utf-8")
     return {"status": "ready", "downloaded": True}

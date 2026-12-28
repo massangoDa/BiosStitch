@@ -527,9 +527,8 @@ def check_ffs(data: bytes, fvs: list[bb.Fv],
     if stats["tiano"]:
         _f(findings, "注意", "BIOS/セクション", None,
            "Tiano圧縮セクションは内部未検査",
-           f"{stats['tiano']}件。UEFIExtractのパスを指定すると"
-           "合成後の検査で展開確認できる",
-           "UEFIExtractを指定するか、公式側と比較する")
+           f"{stats['tiano']}件。Tiano圧縮の中身は未検査",
+           "合成後のUEFIExtract検査か、公式側との比較で確認する")
     if stats["other_compression"] or stats["unknown_guided"]:
         _f(findings, "注意", "BIOS/セクション", None,
            "未対応形式のセクション",
@@ -784,19 +783,25 @@ def _parse_key_sig(data: bytes, pos: int):
 
 def _rsa_pkcs1_verify(ks: dict, signed: bytes) -> bool | None:
     """True/False, or None when scheme/alg unsupported."""
+    return _rsa_verify_variant(ks, signed, False, False, False)
+
+
+def _rsa_verify_variant(ks: dict, signed: bytes, mod_big: bool,
+                        sig_big: bool, raw_hash: bool) -> bool | None:
     if ks["sig_scheme"] != 0x0014:
         return None
     alg = _HASH_ALGS.get(ks["hash_alg"])
     if not alg:
         return None
-    n = int.from_bytes(ks["modulus"], "little")
-    s = int.from_bytes(ks["signature"], "little")
-    if s >= n or n == 0:
+    n = int.from_bytes(ks["modulus"], "big" if mod_big else "little")
+    sig = int.from_bytes(ks["signature"], "big" if sig_big else "little")
+    if sig >= n or n == 0:
         return False
     klen = ks["key_bits"] // 8
-    em = pow(s, ks["exponent"], n).to_bytes(klen, "big")
+    em = pow(sig, ks["exponent"], n).to_bytes(klen, "big")
     digest = hashlib.new(alg, signed).digest()
-    tail = b"\x00" + _DIGEST_INFO[alg] + digest
+    tail = b"\x00" + (digest if raw_hash
+                       else _DIGEST_INFO[alg] + digest)
     if len(em) < len(tail) + 11:
         return False
     expected = b"\x00\x01" + b"\xff" * (len(em) - len(tail) - 2) + tail
@@ -804,15 +809,28 @@ def _rsa_pkcs1_verify(ks: dict, signed: bytes) -> bool | None:
 
 
 def _verify_variants(ks: dict, variants: dict[str, bytes]):
-    """Try signed-data range and endianness variants."""
+    """Try signed-data range, endianness and padding variants.
+
+    Intel manifests store modulus/signature little-endian, but vendor
+    tools have shipped both orders and both DigestInfo and raw-hash
+    PKCS#1 v1.5 padding, so a single assumed combination produces
+    false "signature failure" warnings on healthy images.  Trying all
+    combinations cannot create a false pass: each is a full RSA
+    verification against the manifest's own key.
+    """
     results = {}
     for name, blob in variants.items():
-        results[name] = _rsa_pkcs1_verify(ks, blob)
-        swapped = dict(ks)
-        swapped["modulus"] = ks["modulus"][::-1]
-        swapped["signature"] = ks["signature"][::-1]
-        results[name + "（鍵/署名ビッグエンディアン）"] = \
-            _rsa_pkcs1_verify(swapped, blob)
+        for mod_big in (False, True):
+            for sig_big in (False, True):
+                for raw in (False, True):
+                    label = name
+                    if mod_big or sig_big:
+                        label += (f"（鍵{'BE' if mod_big else 'LE'}/"
+                                  f"署名{'BE' if sig_big else 'LE'}）")
+                    if raw:
+                        label += "（生ハッシュ）"
+                    results[label] = _rsa_verify_variant(
+                        ks, blob, mod_big, sig_big, raw)
     for name, result in results.items():
         if result is True:
             return True, name
@@ -885,25 +903,31 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
                 return off, data[off:off + entry["size"]]
         return None, b""
 
-    # ACM structural check.
+    # ACM structural check.  The FIT size field for a Startup ACM is
+    # defined as 0 (not used), so the module size comes from the ACM
+    # header itself; slicing entry["size"] bytes always yields empty
+    # and used to report every healthy ACM as unlocatable.
     for e in entries:
         if e["type"] == 0x02:
-            off, blob = component(e)
-            if off is None or len(blob) < 0x20:
+            addr = e["addr"] & 0xFFFFFFFF
+            off = _phys_to_off(data, addr)
+            if not (0 <= off and off + 0x20 <= len(data)):
                 _f(findings, "注意", "Boot Guard", e["offset"],
                    "Startup ACMの配置を特定できない",
-                   f"FIT addr={e['addr']:#x} size={e['size']:#x} "
-                   f"ダンプ内換算={_phys_to_off(data, e['addr'] & 0xFFFFFFFF):#x} "
-                   f"ダンプサイズ={len(data):#x}",
+                   f"FIT addr={e['addr']:#x} "
+                   f"ダンプ内換算={off:#x} ダンプサイズ={len(data):#x}",
                    "FIT/ACM破損の疑い")
-            else:
-                mtype, = struct.unpack_from("<H", blob, 0)
-                vendor, = struct.unpack_from("<I", blob, 0x10)
-                date, = struct.unpack_from("<I", blob, 0x14)
-                _f(findings, "情報" if (mtype == 2 and vendor == 0x8086)
-                   else "注意", "Boot Guard", off, "Startup ACMあり",
-                   f"ModuleType={mtype} Vendor={vendor:#x} Date={date:08x}",
-                   "")
+                continue
+            mtype, = struct.unpack_from("<H", data, off)
+            vendor, = struct.unpack_from("<I", data, off + 0x10)
+            date, = struct.unpack_from("<I", data, off + 0x14)
+            acm_size = struct.unpack_from("<I", data, off + 0x18)[0] * 4
+            ok = mtype == 2 and vendor == 0x8086
+            _f(findings, "情報" if ok else "注意", "Boot Guard", off,
+               "Startup ACMあり" if ok else "Startup ACMヘッダが想定と違う",
+               f"ModuleType={mtype} Vendor={vendor:#x} Date={date:08x} "
+               f"Size={acm_size}B（FITのsize欄は仕様上0）",
+               "" if ok else "ACM配置ずれか破損の疑い")
 
     km_entries = [e for e in entries if e["type"] == 0x0B]
     bpm_entries = [e for e in entries if e["type"] == 0x0C]
@@ -960,7 +984,7 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
                        f"方式={ks['sig_scheme']:#06x} "
                        f"ハッシュ={ks['hash_alg']:#06x}）",
                 None: "未対応の署名方式"}[result],
-               "署名検証に失敗。公式同版と起動コードが一致するなら判定側の読み違いを疑う"
+               "署名検証に失敗。Boot Guard未強制機ではダミーのマニフェストもあり、""それ自体はダンプ破損ではない。公式同版と一致するかで切り分ける"
                if result is False else
                "信頼の起点（ヒューズ内の鍵ハッシュ）はダンプ外")
             root_hashes = _key_hash_candidates(ks)
@@ -980,10 +1004,13 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
                "BPM署名要素(__PMSG__)なし", "", "BPM破損の疑い")
             continue
         if struct_ver == 0x10:
-            ks = _parse_key_sig(blob, pmsg + 12)
-            signed = blob[:pmsg + 12]
-            signed_variants = {"__PMSG__ヘッダまで": signed,
+            # __PMSG__ = tag(8) + version(1) + BG_RSA_ENTRY.
+            ks = _parse_key_sig(blob, pmsg + 9)
+            signed_variants = {"__PMSG__+versionまで": blob[:pmsg + 9],
                                "__PMSG__の手前まで": blob[:pmsg]}
+            if not ks:  # tolerate tools that pad the element header
+                ks = _parse_key_sig(blob, pmsg + 12)
+                signed_variants["__PMSG__ヘッダまで"] = blob[:pmsg + 12]
         else:
             ks_off = struct.unpack_from("<H", blob, 0x0C)[0] \
                 if len(blob) >= 0x0E else 0
@@ -1015,50 +1042,73 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
                    f"方式={ks['sig_scheme']:#06x} "
                    f"ハッシュ={ks['hash_alg']:#06x}）",
             None: "未対応の署名方式"}[result],
-           "署名検証に失敗。公式同版と起動コードが一致するなら判定側の読み違いを疑う"
+           "署名検証に失敗。Boot Guard未強制機ではダミーのマニフェストもあり、""それ自体はダンプ破損ではない。公式同版と一致するかで切り分ける"
            if result is False else "")
-        # IBB digest (v1 layout).
-        if struct_ver == 0x10:
-            ibbs = blob.find(b"__IBBS__")
-            if ibbs >= 0:
-                parsed = _parse_hash_struct(blob, ibbs + 0x38)
-                if parsed:
-                    _, _, pos = parsed
-                    pos += 4  # IbbEntryPoint
-                    digest_parsed = _parse_hash_struct(blob, pos)
-                    if digest_parsed:
-                        alg, expected, pos = digest_parsed
-                        seg_count = blob[pos] if pos < len(blob) else 0
-                        pos += 1
-                        alg_name = _HASH_ALGS.get(alg)
-                        if alg_name and 0 < seg_count <= 32:
-                            h = hashlib.new(alg_name)
-                            ok = True
-                            for i in range(seg_count):
-                                seg = pos + i * 12
-                                if seg + 12 > len(blob):
-                                    ok = False
-                                    break
-                                flags, base, size = struct.unpack_from(
-                                    "<HII", blob, seg + 2)
-                                if flags & 1:
-                                    continue  # non-hashed segment
-                                soff = _phys_to_off(data, base)
-                                if not (0 <= soff
-                                        and soff + size <= len(data)):
-                                    ok = False
-                                    break
-                                h.update(data[soff:soff + size])
-                            if ok:
-                                match = h.digest() == expected
-                                info["ibb_digest_match"] = match
-                                _f(findings,
-                                   "情報" if match else "重大",
-                                   "Boot Guard", off, "IBBダイジェスト照合",
-                                   "一致" if match else "不一致",
-                                   "" if match else
-                                   "BIOS本体がBPM宣言と違う。"
-                                   "Verified Boot有効機では起動しない")
+        # IBB digest.  Two layouts exist in the wild:
+        #  v1 (BG 1.x): __IBBS__ + 0x60 = IbbHash struct, then a
+        #    descriptor count byte, then 12B descriptors.
+        #  CBnT: __IBBS__ + 0x38 = PostIbbHash, +4 entry point, then
+        #    IbbHash struct, segment count, 12B segments.
+        # Only a structurally plausible layout (known hash alg,
+        # 1..32 segments, all inside the dump) may report a mismatch.
+        ibbs = blob.find(b"__IBBS__")
+        if ibbs >= 0:
+            layouts = []
+            parsed = _parse_hash_struct(blob, ibbs + 0x60)
+            if parsed:
+                layouts.append(("v1", parsed, parsed[2]))
+            parsed = _parse_hash_struct(blob, ibbs + 0x38)
+            if parsed:
+                digest_parsed = _parse_hash_struct(blob, parsed[2] + 4)
+                if digest_parsed:
+                    layouts.append(("CBnT", digest_parsed, digest_parsed[2]))
+            verdict = None
+            for layout_name, (alg, expected, _end), pos in layouts:
+                alg_name = _HASH_ALGS.get(alg)
+                if not alg_name or pos >= len(blob):
+                    continue
+                seg_count = blob[pos]
+                pos += 1
+                if not (0 < seg_count <= 32) \
+                        or pos + seg_count * 12 > len(blob):
+                    continue
+                for flags_at in (2, 0):
+                    h = hashlib.new(alg_name)
+                    ok = True
+                    for i in range(seg_count):
+                        seg = pos + i * 12
+                        flags = struct.unpack_from(
+                            "<H", blob, seg + flags_at)[0]
+                        base, size = struct.unpack_from(
+                            "<II", blob, seg + 4)
+                        if flags & 1:
+                            continue  # non-hashed segment
+                        soff = _phys_to_off(data, base)
+                        if not (0 <= soff and soff + size <= len(data)) \
+                                or size == 0:
+                            ok = False
+                            break
+                        h.update(data[soff:soff + size])
+                    if not ok:
+                        continue
+                    match = h.digest() == expected
+                    if match:
+                        verdict = (True, layout_name)
+                        break
+                    if verdict is None:
+                        verdict = (False, layout_name)
+                if verdict and verdict[0]:
+                    break
+            if verdict is not None:
+                match, layout_name = verdict
+                info["ibb_digest_match"] = match
+                _f(findings,
+                   "情報" if match else "重大",
+                   "Boot Guard", off, "IBBダイジェスト照合",
+                   f"{'一致' if match else '不一致'}（{layout_name}配置）",
+                   "" if match else
+                   "BIOS本体がBPM宣言と違う。"
+                   "Verified Boot有効機では起動しない")
     return info
 
 

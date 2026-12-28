@@ -14,10 +14,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import queue
 import re
 import shutil
+import signal
 import struct
 import subprocess
+import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -547,7 +552,8 @@ class BuildResult:
 
 
 def synthesize(analysis: Analysis, output_path: str | Path,
-               uefiextract_path: str | None = None) -> BuildResult:
+               uefiextract_path: str | None = None,
+               cancel_event=None, progress=None) -> BuildResult:
     if not analysis.synthesizable:
         raise ValueError(f"合成不可: {analysis.classification}。"
                          "配置が証明できていないファイルは書き込まない")
@@ -616,7 +622,8 @@ def synthesize(analysis: Analysis, output_path: str | Path,
     Path(str(output_path) + ".sha256").write_text(
         f"{digest}  {output_path.name}\n", encoding="utf-8")
 
-    uefi_msg = run_uefiextract(output_path, uefiextract_path)
+    uefi_msg = run_uefiextract(output_path, uefiextract_path,
+                               cancel_event=cancel_event, progress=progress)
     checks.append(uefi_msg)
 
     report = {
@@ -653,15 +660,129 @@ def find_uefiextract(explicit: str | None = None) -> str | None:
     return None
 
 
-def run_uefiextract(image: Path, explicit: str | None = None) -> str:
+def _tools_env() -> dict:
+    """PATH with tools/ first, so BIOSUtilities finds 7zzs/uefiextract."""
+    env = dict(os.environ)
+    try:
+        import tools_setup
+        env["PATH"] = str(tools_setup.TOOLS_DIR) + os.pathsep + env.get("PATH", "")
+    except Exception:  # noqa: BLE001
+        pass
+    return env
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError, OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=3)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        proc.kill()
+    proc.wait(timeout=5)
+
+
+def run_streaming(cmd: list[str], timeout: float = 180,
+                  cancel_event: threading.Event | None = None,
+                  progress=None, cwd: str | None = None):
+    """Run a child with stdin closed, streaming output line by line.
+
+    Returns (returncode or None, log text, status) where status is
+    "ok" / "timeout" / "cancelled" / "error".  Closing stdin and
+    killing the whole process group matter: BIOSUtilities pauses with
+    input("Press any key to exit...") unless -e is given, and a child
+    left waiting on stdin looks exactly like a hang.
+    """
+    lines: list[str] = [f"$ {' '.join(cmd)}"]
+    if progress:
+        progress(lines[0])
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, errors="replace",
+            bufsize=1, cwd=cwd, env=_tools_env(),
+            start_new_session=(os.name == "posix"))
+    except Exception as e:  # noqa: BLE001
+        return None, "\n".join(lines + [f"実行失敗: {e}"]), "error"
+    q: queue.Queue = queue.Queue()
+
+    def reader():
+        try:
+            for line in proc.stdout:
+                q.put(line.rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+        q.put(None)
+
+    threading.Thread(target=reader, daemon=True).start()
+    deadline = time.monotonic() + timeout
+    status = "ok"
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            status = "cancelled"
+            _kill_tree(proc)
+            break
+        if time.monotonic() > deadline:
+            status = "timeout"
+            _kill_tree(proc)
+            break
+        try:
+            line = q.get(timeout=0.2)
+        except queue.Empty:
+            if proc.poll() is not None and q.empty():
+                break
+            continue
+        if line is None:
+            break
+        lines.append(line)
+        if progress and line:
+            progress(line)
+    # Drain whatever arrived while killing.
+    while True:
+        try:
+            line = q.get(timeout=0.2)
+        except queue.Empty:
+            break
+        if line is None:
+            break
+        lines.append(line)
+        if progress and line:
+            progress(line)
+    proc.wait(timeout=10)
+    if status == "timeout":
+        lines.append(f"{timeout:.0f}秒で終わらなかったので打ち切った")
+    elif status == "cancelled":
+        lines.append("中止した（子プロセスも終了させた）")
+    lines.append(f"終了コード{proc.returncode}")
+    return proc.returncode, "\n".join(lines), status
+
+
+def run_uefiextract(image: Path, explicit: str | None = None,
+                    cancel_event: threading.Event | None = None,
+                    progress=None) -> str:
     exe = find_uefiextract(explicit)
     if not exe:
-        return "UEFIExtract: 未検出（内部FV走査のみ実施。パスを指定すれば検査する）"
-    try:
-        proc = subprocess.run([exe, str(image), "report"], cwd=str(image.parent),
-                              capture_output=True, text=True, timeout=180)
-    except Exception as e:  # noqa: BLE001 - report, don't crash the build
-        return f"UEFIExtract: 実行失敗 {e}"
+        return "UEFIExtract: 未検出（内部FV走査のみ実施）"
+    code, log, status = run_streaming(
+        [exe, str(image), "report"], timeout=180,
+        cancel_event=cancel_event, progress=progress,
+        cwd=str(image.parent))
+    if status != "ok":
+        return f"UEFIExtract: {status}（{log.splitlines()[-2] if len(log.splitlines()) > 1 else log}）"
     report_file = Path(str(image) + ".report.txt")
     detail = ""
     if report_file.exists():
@@ -670,7 +791,7 @@ def run_uefiextract(image: Path, explicit: str | None = None) -> str:
                if "parse error" in ln.lower() or "invalid" in ln.lower()]
         detail = f"、レポート{len(text.splitlines())}行" + \
                  (f"、要確認行{len(bad)}件（レポート参照）" if bad else "、parse error行なし")
-    return f"UEFIExtract: 終了コード{proc.returncode}{detail}"
+    return f"UEFIExtract: 終了コード{code}{detail}"
 
 
 # ------------------------------------------------------- BIOSUtilities glue
@@ -689,45 +810,103 @@ def find_biosutilities(explicit: str | None = None) -> str | None:
     return shutil.which("biosutilities")
 
 
+# BIOSUtilities main.py tries every utility in a fixed order and the
+# first one (Apple EFI PKG) shells out to 7-Zip even for a Dell .rcv,
+# so a missing 7z crashes the whole run before Dell is ever tried --
+# and then it pauses for a keypress.  Run one utility at a time with
+# -u instead: unrelated formats and their external deps cannot block
+# the format the file actually is, and each failure is isolated.
+_UTILITIES_BY_SUFFIX = {
+    ".rcv": ["DellPfsExtract"],
+    ".cap": ["AmiPfatExtract", "AmiUcpExtract", "InsydeIfdExtract",
+             "DellPfsExtract"],
+    ".pkg": ["DellPfsExtract", "AppleEfiPkgExtract"],
+}
+_UTILITIES_ALL = [
+    "DellPfsExtract", "AmiPfatExtract", "AmiUcpExtract",
+    "InsydeIfdExtract", "PhoenixTdkExtract", "PanasonicBiosExtract",
+    "VaioPackageExtract", "FujitsuSfxExtract", "FujitsuUpcExtract",
+    "AwardBiosExtract", "PortwellEfiExtract", "ToshibaComExtract",
+    "AppleEfiPkgExtract", "AppleEfiPbzxExtract", "AppleEfiIm4pSplit",
+]
+
+
 def run_biosutilities(official_path: str | Path, work_dir: str | Path,
-                      explicit: str | None = None) -> tuple[list[Path], str]:
+                      explicit: str | None = None,
+                      cancel_event: threading.Event | None = None,
+                      progress=None, timeout: float = 180,
+                      ) -> tuple[list[Path], str]:
     """Extract a vendor container. Returns (extracted files, log text)."""
-    if Path(official_path).suffix.lower() in (".bin", ".rom"):
-        return [Path(official_path)], \
+    official = Path(official_path)
+    if official.suffix.lower() in (".bin", ".rom"):
+        return [official], \
             "展開済みファイルなので展開しない。そのまま比較に使う"
     tool = find_biosutilities(explicit)
     if not tool:
         return [], ("BIOSUtilitiesがまだ用意できていない。"
                     "起動時の自動取得が終わるか、再試行してほしい")
-    work = Path(work_dir)
-    work.mkdir(parents=True, exist_ok=True)
-    before = {p for p in work.rglob("*") if p.is_file()}
     if tool.endswith(".py"):
         import sys
         import tools_setup
         python = str(tools_setup.venv_python()) \
             if tools_setup.venv_python().exists() else sys.executable
-        cmd = [python, tool, "-o", str(work), str(official_path)]
+        base_cmd = [python, tool]
     else:
-        cmd = [tool, "-o", str(work), str(official_path)]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        log = f"$ {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}\n終了コード{proc.returncode}"
-        if "ModuleNotFoundError" in proc.stderr:
-            mod = proc.stderr.rsplit("No module named ", 1)[-1].strip().strip("'\"")
-            log += (f"\n対処: BIOSUtilitiesの依存モジュール {mod} が無い。"
-                    f"Archなら `sudo pacman -S python-{mod}`、"
-                    f"それ以外は `python -m pip install --user {mod}` "
-                    "で入れてから再実行。展開済み.binを直接選んでもよい")
-    except Exception as e:  # noqa: BLE001
-        return [], f"BIOSUtilities実行失敗: {e}"
-    after = sorted(p for p in work.rglob("*") if p.is_file() and p not in before)
-    return after, log
+        base_cmd = [tool]
+    work = Path(work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    utilities = _UTILITIES_BY_SUFFIX.get(official.suffix.lower(),
+                                         _UTILITIES_ALL)
+    logs: list[str] = []
+    for util in utilities:
+        if cancel_event is not None and cancel_event.is_set():
+            logs.append("中止した")
+            break
+        # One subdir per utility so a failed attempt's leftovers are
+        # never mistaken for the successful attempt's output.
+        attempt = work / util
+        attempt.mkdir(parents=True, exist_ok=True)
+        before = {p for p in attempt.rglob("*") if p.is_file()}
+        # -e: do not pause for a keypress on exit (the v0.5 hang).
+        cmd = base_cmd + ["-e", "-u", util, "-o", str(attempt),
+                          str(official)]
+        if progress:
+            progress(f"BIOSUtilities: {util} で展開を試す")
+        code, log, status = run_streaming(
+            cmd, timeout=timeout, cancel_event=cancel_event,
+            progress=progress)
+        logs.append(log)
+        after = sorted(p for p in attempt.rglob("*")
+                       if p.is_file() and p not in before
+                       and p.stat().st_size > 0)
+        if after:
+            logs.append(f"{util}: {len(after)}件を展開した")
+            return after, "\n".join(logs)
+        if status == "cancelled":
+            break
+        if "ModuleNotFoundError" in log:
+            mod = log.rsplit("No module named ", 1)[-1].splitlines()[0] \
+                .strip().strip("'\"")
+            logs.append(
+                f"対処: BIOSUtilitiesの依存モジュール {mod} が無い。"
+                ".venvの再作成（外部ツールを再試行）で入るはず。"
+                "展開済み.binを直接選んでもよい")
+            break
+        if "requirement could not be found" in log:
+            logs.append(f"{util}: 外部依存が無いので飛ばした"
+                        "（7-Zipは起動時にtools/へ用意される）")
+        elif status == "timeout":
+            logs.append(f"{util}: 時間切れで打ち切った。次の形式を試す")
+        else:
+            logs.append(f"{util}: この形式ではない（終了コード{code}）")
+    return [], "\n".join(logs)
 
 
 def score_extracted_candidate(path: Path, dump_size: int,
                               region_sizes: list[int]) -> int:
     try:
+        if path.stat().st_size > (256 << 20):
+            return -1
         data = path.read_bytes()
     except OSError:
         return -1

@@ -117,32 +117,38 @@ def _boot_guard_image(tamper: bool = False) -> bytes:
     bpm = bytearray()
     bpm += b"__ACBP__" + bytes([0x10, 0x01, 0, 0, 0, 0])
     bpm += struct.pack("<H", 1)                          # NEM pages
-    ibbs = bytearray(0x38)
+    # Real BG 1.x IBBS: tag, 4 version bytes, flags, 20 unknown dwords,
+    # then the IbbHash struct at +0x60, descriptor count, descriptors.
+    ibbs = bytearray(0x60)
     ibbs[0:8] = b"__IBBS__"
     ibbs[8] = 0x10
     bpm += ibbs
-    bpm += struct.pack("<HH", 0x0010, 0)                 # PostIbbHash NULL
-    bpm += struct.pack("<I", seg_phys)                   # entry point
     digest = hashlib.sha256(
         bytes(range(256)) * 16).digest()
     bpm += struct.pack("<HH", 0x000B, len(digest)) + digest
     bpm += bytes([1])                                    # segment count
     bpm += struct.pack("<HHII", 0, 0, seg_phys, seg_size)
-    bpm += b"__PMSG__" + bytes([0x10, 0, 0, 0])
+    # __PMSG__ = tag + 1 version byte + BG_RSA_ENTRY.
+    bpm += b"__PMSG__" + bytes([0x10])
     bpm += _key_sig(bpm_n, bpm_e, bpm_d, bytes(bpm))
 
-    km_off, bpm_off = 0x90000, 0x91000
+    km_off, bpm_off, acm_off = 0x90000, 0x91000, 0x88000
     img[km_off:km_off + len(km)] = km
     img[bpm_off:bpm_off + len(bpm)] = bpm
+    # Startup ACM header; its FIT size field is 0 by specification.
+    struct.pack_into("<H", img, acm_off, 2)              # ModuleType
+    struct.pack_into("<I", img, acm_off + 0x10, 0x8086)  # Vendor
+    struct.pack_into("<I", img, acm_off + 0x14, 0x20200101)
+    struct.pack_into("<I", img, acm_off + 0x18, 0x8000 // 4)
     fit = size - 0x100
-    entries = [(0, 3, 0x00), (km_off, len(km), 0x0B),
+    entries = [(0, 4, 0x00), (acm_off, 0, 0x02), (km_off, len(km), 0x0B),
                (bpm_off, len(bpm), 0x0C)]
     for i, (off, comp_size, ftype) in enumerate(entries):
         e = fit + i * 16
         img[e:e + 16] = b"\x00" * 16
         if i == 0:
             img[e:e + 8] = b"_FIT_   "
-            img[e + 8:e + 11] = (3).to_bytes(3, "little")
+            img[e + 8:e + 11] = (4).to_bytes(3, "little")
         else:
             phys = 0x100000000 - (size - off)
             struct.pack_into("<Q", img, e, phys)
@@ -161,6 +167,9 @@ def test_boot_guard_chain_verifies():
     assert info["bpm_key_hash_match"]
     assert info["ibb_digest_match"] is True
     assert not any(f.severity == "重大" for f in findings), titles(findings)
+    # ACM with FIT size 0 is normal and must not warn.
+    assert any(f.title == "Startup ACMあり" for f in findings)
+    assert not any(f.severity == "注意" for f in findings), titles(findings)
 
 
 def test_boot_guard_ibb_tamper_detected():
