@@ -171,6 +171,54 @@ def parse_ifd(data: bytes) -> list[Region]:
     return sorted(regions, key=lambda r: r.base)
 
 
+def descriptor_regions(data: bytes) -> tuple[list[Region], dict]:
+    """Recover regions from FLREG entries even if the IFD signature
+    is destroyed.
+
+    A full SPI dump whose 4 signature bytes at 0x10 were corrupted
+    still carries a plausible Flash Descriptor: FLMAP0 points at the
+    FLREG table, Descriptor/BIOS/ME regions are aligned, inside the
+    file, and non-overlapping, and BIOS ends at the top of the chip.
+    That is strong evidence this is a full image with a broken
+    Descriptor -- not a BIOS-region-only file.  Returns ([], evidence)
+    when the structure is not plausible enough to trust.
+    """
+    evidence: dict = {"signature": data[0x10:0x14].hex() if len(data) >= 0x14 else ""}
+    if len(data) < 0x1000:
+        return [], evidence
+    flmap0 = struct.unpack_from("<I", data, 0x14)[0]
+    frba = ((flmap0 >> 16) & 0xFF) << 4
+    if frba == 0 or frba + 16 * 4 > 0x1000:
+        frba = 0x40
+    evidence["frba"] = frba
+    regions: list[Region] = []
+    for i in range(16):
+        flreg = struct.unpack_from("<I", data, frba + i * 4)[0]
+        base = (flreg & 0x7FFF) << 12
+        limit = (((flreg >> 16) & 0x7FFF) << 12) | 0xFFF
+        if base > limit or base >= len(data) or limit >= len(data):
+            continue
+        regions.append(Region(i, REGION_NAMES.get(i, f"Region{i}"),
+                              base, limit + 1 - base))
+    regions.sort(key=lambda r: r.base)
+    evidence["plausible_regions"] = [r.name for r in regions]
+    by_name = {r.name: r for r in regions}
+    bios = by_name.get("BIOS")
+    me = by_name.get("ME/CSME")
+    descriptor = by_name.get("Descriptor")
+    overlap = any(cur.base < prev.end
+                  for prev, cur in zip(regions, regions[1:]))
+    plausible = (
+        len(regions) >= 3 and not overlap
+        and descriptor is not None and descriptor.base == 0
+        and bios is not None and bios.size >= (1 << 20)
+        and bios.end == len(data)
+        and me is not None and me.size >= 0x10000
+        and ff_ratio(data[:0x1000]) > 0.5)
+    evidence["plausible"] = plausible
+    return (regions if plausible else []), evidence
+
+
 def scan_fvs(data: bytes) -> list[Fv]:
     fvs: list[Fv] = []
     pos = 0
@@ -381,9 +429,20 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
     a.official_fvs = scan_fvs(official)
 
     if not a.dump_regions:
-        a.reasons.append("ダンプ先頭にIntel Flash Descriptorが無い。"
-                         "AMD/単一BIOS region/2チップ構成の可能性。全体を1区画として扱う")
-        a.dump_regions = [Region(1, "BIOS", 0, len(dump))]
+        recovered, _evidence = descriptor_regions(dump)
+        if recovered:
+            # Signature destroyed but FLREG structure intact: this is
+            # a full image with a broken Descriptor, and the regions
+            # (including Descriptor itself) can be repaired by
+            # replacement from a full official image.
+            a.dump_regions = recovered
+            a.reasons.append(
+                "Descriptor署名が壊れているが、FLREG表から区画を復元できた。"
+                "フルイメージのDescriptor破損として扱う")
+        else:
+            a.reasons.append("ダンプ先頭にIntel Flash Descriptorが無い。"
+                             "AMD/単一BIOS region/2チップ構成の可能性。全体を1区画として扱う")
+            a.dump_regions = [Region(1, "BIOS", 0, len(dump))]
 
     bios_region = next((r for r in a.dump_regions if r.name == "BIOS"), None)
     official_delta: int | None = None   # dump_offset - official_offset
@@ -469,8 +528,11 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
             else:
                 d = diff_ratio(dump[r.base:r.end], official[off:off + r.size])
                 keep = r.name in KEEP_BY_DEFAULT
-                rec = ("個体固有/設定を含むため保持を推奨" if keep else
-                       "置き換え候補" if d > 0.001 else "ほぼ同一（置き換えても同じ）")
+                if r.name == "Descriptor" and dump[0x10:0x14] != IFD_SIGNATURE:
+                    rec = "置き換え候補（Descriptor署名が壊れている）"
+                else:
+                    rec = ("個体固有/設定を含むため保持を推奨" if keep else
+                           "置き換え候補" if d > 0.001 else "ほぼ同一（置き換えても同じ）")
                 a.segments.append(Segment(
                     name=r.name, dump_offset=r.base, size=r.size,
                     official_offset=off, diff_ratio=d,

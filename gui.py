@@ -164,6 +164,7 @@ class MainWindow(QMainWindow):
         self.extracted_candidates: list[Path] = []
         self.output_path: str | None = None
         self._filling = False
+        self._auto_diag_key = None
 
         root = QWidget()
         layout = QVBoxLayout(root)
@@ -209,9 +210,13 @@ class MainWindow(QMainWindow):
         self.official_edit = self._path_field(
             left_layout, "公式ファイル（任意）",
             "メーカー配布のBIOS。診断の比較と合成の置き換え元になる")
-        for edit in (self.dump_edit, self.official_edit):
-            edit.textChanged.connect(lambda _t: (self._refresh_tree(),
-                                                 self._schedule_preview()))
+        self.dump_edit.textChanged.connect(
+            lambda _t: (self._refresh_tree(), self._schedule_preview(),
+                        self._schedule_auto_diagnose(),
+                        self._update_next_step()))
+        self.official_edit.textChanged.connect(
+            lambda _t: (self._refresh_tree(), self._schedule_preview(),
+                        self._update_next_step()))
         open_row = QHBoxLayout()
         open_dump_btn = QPushButton("ダンプを開く")
         open_dump_btn.clicked.connect(lambda: self._pick(
@@ -223,9 +228,6 @@ class MainWindow(QMainWindow):
         open_row.addWidget(open_dump_btn)
         open_row.addWidget(open_official_btn)
         left_layout.addLayout(open_row)
-        self.extract_btn = QPushButton("公式ファイルを展開する")
-        self.extract_btn.clicked.connect(self.on_extract)
-        left_layout.addWidget(self.extract_btn)
         self.detail_box = QGroupBox("詳細設定（外部ツールのパス上書き）")
         self.detail_box.setCheckable(True)
         self.detail_box.setChecked(False)
@@ -252,17 +254,27 @@ class MainWindow(QMainWindow):
         center_layout = QVBoxLayout(center)
         center_layout.setContentsMargins(0, 0, 0, 0)
         center_layout.setSpacing(8)
+        # All workflow actions live in this one numbered bar, in the
+        # order they are used. The next recommended one is outlined
+        # and named in the line below; file opening stays on the left.
         buttons = QHBoxLayout()
-        self.diagnose_btn = QPushButton("診断する")
-        self.analyze_btn = QPushButton("比較・解析する")
-        self.apply_rec_btn = QPushButton("推奨を適用")
+        self.diagnose_btn = QPushButton("1. 診断（自動）")
+        self.diagnose_btn.setToolTip("ダンプを入れると自動で診断する。"
+                                     "これは再診断用")
+        self.extract_btn = QPushButton("2. 公式を展開")
+        self.analyze_btn = QPushButton("3. 比較・解析")
+        self.apply_rec_btn = QPushButton("4. 推奨を適用")
         self.apply_rec_btn.setEnabled(False)
-        self.build_btn = QPushButton("合成ファイルを保存")
+        self.build_btn = QPushButton("5. 合成を保存")
         self.build_btn.setEnabled(False)
         self.cancel_btn = QPushButton("中止")
         self.cancel_btn.setEnabled(False)
+        self.workflow_buttons = [
+            self.diagnose_btn, self.extract_btn, self.analyze_btn,
+            self.apply_rec_btn, self.build_btn]
         for btn, slot in (
                 (self.diagnose_btn, self.on_diagnose),
+                (self.extract_btn, self.on_extract),
                 (self.analyze_btn, self.on_analyze),
                 (self.apply_rec_btn, self.on_apply_recommendations),
                 (self.build_btn, self.on_build),
@@ -270,6 +282,10 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(slot)
             buttons.addWidget(btn)
         center_layout.addLayout(buttons)
+        self.next_step = QLabel("")
+        self.next_step.setFont(QFont("", -1, QFont.Weight.Bold))
+        self.next_step.setWordWrap(True)
+        center_layout.addWidget(self.next_step)
 
         self.build_reason = QLabel("合成ファイルを保存できない理由: まだ比較・解析していない")
         self.build_reason.setWordWrap(True)
@@ -311,22 +327,31 @@ class MainWindow(QMainWindow):
             ["置き換える", "区画", "番地", "サイズ", "差分", "推奨", "保護"])
         self.seg_table.itemChanged.connect(self._on_selection_changed)
         self.seg_table.itemSelectionChanged.connect(self.on_segment_selected)
+        self.seg_table.setVisible(False)
         center_layout.addWidget(self.seg_table, stretch=1)
         self.prot_table = self._table(
             ["保護する", "種類", "番地", "サイズ", "確度", "プレビュー"])
         self.prot_table.itemChanged.connect(self._on_selection_changed)
+        self.prot_table.setVisible(False)
         center_layout.addWidget(self.prot_table, stretch=1)
 
-        self.log_box = QGroupBox("ログ")
-        self.log_box.setCheckable(True)
+        log_header = QHBoxLayout()
+        self.log_box = QCheckBox("ログ")
         self.log_box.setChecked(False)
-        log_layout = QVBoxLayout(self.log_box)
+        log_header.addWidget(self.log_box)
+        log_header.addStretch(1)
+        self.log_copy_btn = QPushButton("ログをコピー")
+        self.log_copy_btn.clicked.connect(self.on_copy_log)
+        log_header.addWidget(self.log_copy_btn)
+        center_layout.addLayout(log_header)
         self.log = QTextEdit(readOnly=True)
         self.log.setMaximumHeight(160)
-        log_layout.addWidget(self.log)
+        self.log.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard)
         self.log_box.toggled.connect(self.log.setVisible)
         self.log.setVisible(False)
-        center_layout.addWidget(self.log_box)
+        center_layout.addWidget(self.log)
         main_splitter.addWidget(center)
 
         # ---- right: before/after + evidence ----
@@ -361,10 +386,15 @@ class MainWindow(QMainWindow):
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(200)
         self._preview_timer.timeout.connect(self._refresh_preview)
+        self._auto_diag_timer = QTimer(self)
+        self._auto_diag_timer.setSingleShot(True)
+        self._auto_diag_timer.setInterval(500)
+        self._auto_diag_timer.timeout.connect(self._maybe_auto_diagnose)
 
         self.setCentralWidget(root)
         self._refresh_tree()
         self._refresh_preview()
+        self._update_next_step()
         self._start_tools_setup()
 
     # ------------------------------------------------------------- tools
@@ -446,8 +476,7 @@ class MainWindow(QMainWindow):
         self._job_timer.start()
         self.progress.setVisible(True)
         self.cancel_btn.setEnabled(True)
-        for btn in (self.diagnose_btn, self.extract_btn, self.analyze_btn,
-                    self.build_btn):
+        for btn in self.workflow_buttons:
             btn.setEnabled(False)
         self.worker = Worker(fn)
         self.worker.progress.connect(self.say)
@@ -460,9 +489,8 @@ class MainWindow(QMainWindow):
         self.job_status.setVisible(False)
         self.progress.setVisible(False)
         self.cancel_btn.setEnabled(False)
-        for btn in (self.diagnose_btn, self.extract_btn, self.analyze_btn):
-            btn.setEnabled(True)
         self._update_build_state()
+        self._update_next_step()
 
     def _job_done(self, on_done, result) -> None:
         self._job_finished_ui()
@@ -728,6 +756,107 @@ class MainWindow(QMainWindow):
                 lines.append(f"  …他{len(ranges) - 12}範囲")
         self.preview.setPlainText("\n".join(lines))
 
+
+    # ------------------------------------------------------------- workflow
+    def on_copy_log(self) -> None:
+        QApplication.clipboard().setText(self.log.toPlainText())
+        self.log_copy_btn.setText("コピーした")
+        QTimer.singleShot(
+            1500, lambda: self.log_copy_btn.setText("ログをコピー"))
+
+    def _schedule_auto_diagnose(self) -> None:
+        if hasattr(self, "_auto_diag_timer"):
+            self._auto_diag_timer.start()
+
+    def _maybe_auto_diagnose(self) -> None:
+        """Diagnose automatically when a dump file is put in.
+
+        Debounced and keyed by (path, size, mtime) so typing a path
+        or re-selecting the same file does not rerun it, and a job
+        already running defers instead of colliding.
+        """
+        dump = self.dump_edit.text().strip()
+        if not dump:
+            return
+        try:
+            stat = Path(dump).stat()
+        except OSError:
+            return
+        if not Path(dump).is_file():
+            return
+        key = (str(Path(dump).resolve()), stat.st_size, stat.st_mtime_ns)
+        if key == self._auto_diag_key:
+            return
+        if self.worker and self.worker.isRunning():
+            self._auto_diag_timer.start()
+            return
+        self._auto_diag_key = key
+        self.say(f"ダンプを検出したので自動で診断する: {Path(dump).name}")
+        self.on_diagnose()
+
+    def _reset_results(self) -> None:
+        """Drop stale results so an old file's detail never lingers."""
+        self.diagnosis = None
+        self.analysis = None
+        self.output_path = None
+        self.conclusion.setText("結論: 診断中…")
+        self.region_map.set_items([])
+        self.diag_table.setRowCount(0)
+        self.seg_table.setRowCount(0)
+        self.prot_table.setRowCount(0)
+        self.seg_table.setVisible(False)
+        self.prot_table.setVisible(False)
+        self.apply_rec_btn.setEnabled(False)
+        self.detail.setPlainText("診断が終わると、ここに根拠を表示する")
+        self._refresh_tree()
+        self._schedule_preview()
+
+    def _update_next_step(self) -> None:
+        """One line naming the next action, and outline that button."""
+        if not hasattr(self, "next_step"):
+            return
+        dump = self.dump_edit.text().strip()
+        official = self.official_edit.text().strip()
+        running = bool(self.worker and self.worker.isRunning())
+        nxt = None
+        if running:
+            text = "次: 実行中。終わるまで待つか、中止する"
+        elif not dump:
+            text = "次: 左でダンプを開く（入れると自動で診断する）"
+        elif self.diagnosis is None:
+            text = "次: 1. 診断（自動で始まらなければ押す）"
+            nxt = self.diagnose_btn
+        elif not official:
+            text = ("次: 左で公式ファイルを開く"
+                    "（.rcv/.exeなら開いたあと 2. 公式を展開）")
+        elif self.analysis is None:
+            if Path(official).suffix.lower() in (".rcv", ".exe", ".cap") \
+                    and official not in [str(c) for c in
+                                         self.extracted_candidates]:
+                text = "次: 2. 公式を展開"
+                nxt = self.extract_btn
+            else:
+                text = "次: 3. 比較・解析"
+                nxt = self.analyze_btn
+        elif not self.build_btn.isEnabled():
+            text = "次: 置き換える区画を選ぶか、4. 推奨を適用"
+            nxt = self.apply_rec_btn
+        else:
+            text = "次: 右で置き換え前／後を確認して、5. 合成を保存"
+            nxt = self.build_btn
+        self.next_step.setText(text)
+        for btn in self.workflow_buttons:
+            btn.setStyleSheet(
+                "QPushButton { border: 2px solid palette(highlight);"
+                " font-weight: bold; }" if btn is nxt else "")
+        # Enable only what can actually run now.
+        if not running:
+            self.diagnose_btn.setEnabled(bool(dump))
+            self.extract_btn.setEnabled(bool(official))
+            self.analyze_btn.setEnabled(bool(dump and official))
+            self.apply_rec_btn.setEnabled(
+                bool(self.analysis and self.analysis.synthesizable))
+
     # ------------------------------------------------------------- diagnose
     def on_diagnose(self) -> None:
         dump = self.dump_edit.text().strip()
@@ -736,6 +865,8 @@ class MainWindow(QMainWindow):
                                 "ダンプが選ばれていない。先にダンプを開いてください")
             return
         official = self.official_edit.text().strip() or None
+        self._reset_results()
+        self._update_next_step()
         self._run(lambda _cancel, _progress: dg.diagnose(
                       dump, official_path=official),
                   self._diagnosed, label="診断中")
@@ -781,6 +912,12 @@ class MainWindow(QMainWindow):
         self.say(f"診断レポート: {report}")
         self._refresh_tree()
         self._schedule_preview()
+        self._update_next_step()
+        if self.diag_table.rowCount():
+            self.diag_table.selectRow(0)
+        else:
+            self.detail.setPlainText(
+                "表示する所見はない（情報(i)を表示すると通った検査も出る）")
 
     def _fill_findings(self) -> None:
         if not self.diagnosis:
@@ -885,7 +1022,9 @@ class MainWindow(QMainWindow):
             self.say(f"展開候補: {p} ({bb.fmt_size(p.stat().st_size)})")
         self.official_edit.setText(str(ranked[0]))
         self.say(f"→ 公式ファイル欄を最有力候補に差し替えた: {ranked[0].name}"
-                 "（違う場合は手で選び直す）")
+                 "（違う場合は左のツリーで選び直す）")
+        self._refresh_tree()
+        self._update_next_step()
 
     # ------------------------------------------------------------- analyze
     def on_analyze(self) -> None:
@@ -920,6 +1059,11 @@ class MainWindow(QMainWindow):
             items.append({"name": s.name.strip(), "offset": s.dump_offset,
                           "size": s.size, "state": state})
         self.region_map.set_items(items)
+        self.seg_table.setVisible(True)
+        self.prot_table.setVisible(True)
+        self.detail.setPlainText(
+            "区画の行を選ぶと詳細を表示する。"
+            "置き換え前／後は右側で確認できる")
         self._fill_segments()
         self.apply_rec_btn.setEnabled(a.synthesizable)
         self._refresh_tree()
@@ -1046,6 +1190,7 @@ class MainWindow(QMainWindow):
             self.build_btn.setEnabled(False)
             self.build_reason.setText(
                 "合成ファイルを保存できない理由: まだ比較・解析していない")
+            self._update_next_step()
             return
         if not a.synthesizable:
             self.build_btn.setEnabled(False)
@@ -1059,12 +1204,14 @@ class MainWindow(QMainWindow):
             self.build_reason.setText(
                 "合成ファイルを保存できない理由: 置き換える区画が"
                 "選ばれていない（初期値は全て「残す」）")
+            self._update_next_step()
             return
         self.build_btn.setEnabled(True)
         total = sum(s.size for s in chosen)
         self.build_reason.setText(
             f"置き換える区画 {len(chosen)}件 / {bb.fmt_size(total)}。"
             "保存前に確認画面を出す")
+        self._update_next_step()
 
     # ------------------------------------------------------------- build
     def on_build(self) -> None:

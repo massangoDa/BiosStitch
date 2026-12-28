@@ -235,3 +235,22 @@ def test_duplicated_halves(tmp_path):
 def test_serial_masked_in_findings(tmp_path):
     d = run(tmp_path, healthy())
     assert all("ABC1234" not in f.detail for f in d.findings)
+
+
+def test_destroyed_descriptor_signature_is_major(tmp_path):
+    # 03_descriptor case: full image, only the IFD signature bytes are
+    # destroyed. That is a Descriptor abnormality, not a mild warning,
+    # and regions must still be recovered from the FLREG table.
+    from test_bios_builder import DUMP
+    broken = bytearray(DUMP)
+    broken[0x10:0x14] = b"\x00\x00\x00\x00"
+    p = tmp_path / "03_descriptor.bin"
+    p.write_bytes(bytes(broken))
+    d = dg.diagnose(p)
+    desc = [f for f in d.findings if f.area == "Descriptor"]
+    assert any(f.severity == "重大" and "署名が壊れている" in f.title
+               for f in desc), [(f.severity, f.title) for f in d.findings]
+    assert d.verdict.startswith("異常あり")
+    assert {r.name for r in d.regions} >= {"Descriptor", "ME/CSME", "BIOS"}
+    assert next(r for r in d.regions
+                if r.name == "Descriptor").status == "署名異常"

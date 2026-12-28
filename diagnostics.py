@@ -127,6 +127,12 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
                 "クリップの接触を直して読み直し、2回読んで一致確認")
 
     regions = bb.parse_ifd(data)
+    descriptor_broken = False
+    if not regions and data[0x10:0x14] != bb.IFD_SIGNATURE:
+        recovered, _evidence = bb.descriptor_regions(data)
+        if recovered:
+            regions = recovered
+            descriptor_broken = True
     fvs = bb.scan_fvs(data)
     bios_region = next((r for r in regions if r.name == "BIOS"), None)
     me_region = next((r for r in regions if r.name == "ME/CSME"), None)
@@ -134,7 +140,13 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
 
     # ---------------------------------------------------------- descriptor
     if data[0x10:0x14] != bb.IFD_SIGNATURE:
-        if fvs:
+        if descriptor_broken:
+            add("重大", "Descriptor", 0x10, "Descriptor署名が壊れている",
+                f"0x10の署名が {data[0x10:0x14].hex()}（期待 5aa5f00f）。"
+                "FLREG表からは区画を復元できたので、BIOS regionのみではなく"
+                "フルイメージのDescriptor破損",
+                "公式フルイメージのDescriptorで置き換える合成をする")
+        elif fvs:
             add("注意", "Descriptor", 0x10, "Flash Descriptor署名なし、FVはあり",
                 "BIOS regionのみのダンプ、AMD構成、またはDescriptor破損",
                 "チップ全体のダンプかどうか確認。全体なら公式regionで合成し直す")
@@ -184,7 +196,8 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
     for r in regions:
         chunk = data[r.base:r.end]
         ff = bb.ff_ratio(chunk)
-        status = "正常に見える"
+        status = "署名異常" if (descriptor_broken and r.name == "Descriptor") \
+            else "正常に見える"
         if ff == 1.0 and r.name != "Descriptor":
             status = "消去済み"
             add("致命" if r.name in ("BIOS", "ME/CSME") else "重大",

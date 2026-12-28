@@ -178,3 +178,19 @@ def test_preview_matches_synthesize(tmp_path):
     assert ranges and all(0 <= s < e <= len(DUMP) for s, e in ranges)
     # Protected identity bytes survive in the preview too.
     assert b"ABC1234" in preview
+
+
+def test_destroyed_descriptor_regions_recovered_for_synthesis(tmp_path):
+    broken = bytearray(DUMP)
+    broken[0x10:0x14] = b"\xde\xad\xbe\xef"
+    dump = write(tmp_path, "03_descriptor.bin", bytes(broken))
+    official = write(tmp_path, "official_full.bin",
+                     make_image(0xBB, b"XYZ9876",
+                                b"XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"))
+    a = bb.analyze(dump, official)
+    assert a.classification == "フルSPIイメージ" and a.synthesizable
+    desc = next(s for s in a.segments if s.name == "Descriptor")
+    assert "署名が壊れている" in desc.recommendation
+    desc.replace = True
+    preview, _ = bb.build_output_bytes(a)
+    assert preview[0x10:0x14] == bb.IFD_SIGNATURE
