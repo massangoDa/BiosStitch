@@ -33,6 +33,9 @@ class MainWindow(QMainWindow):
 
         self.dump_edit = self._file_row(layout, "ダンプ (.bin)",
                                         "BIOSダンプ (*.bin *.rom);;すべて (*)")
+        self.second_edit = self._file_row(
+            layout, "2回目ダンプ（任意・読み出し確認）",
+            "BIOSダンプ (*.bin *.rom);;すべて (*)")
         self.official_edit = self._file_row(
             layout, "公式ファイル (.rcv/.exe/展開済み.bin)",
             "公式ファイル (*.rcv *.exe *.bin *.rom *.cap);;すべて (*)")
@@ -117,7 +120,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "未選択", "ダンプを選んでほしい")
             return
         try:
-            d = dg.diagnose(dump)
+            d = dg.diagnose(
+                dump,
+                second_path=self.second_edit.text().strip() or None,
+                official_path=self.official_edit.text().strip() or None)
         except Exception as e:  # noqa: BLE001
             QMessageBox.critical(self, "診断失敗", str(e))
             return
@@ -134,11 +140,13 @@ class MainWindow(QMainWindow):
         for r in d.regions:
             self.say(f"{r.name}: {hex(r.offset)} {bb.fmt_size(r.size)} "
                      f"FF{r.ff_ratio:.1%} エントロピー{r.entropy} {r.status}")
+        if d.passed_checks:
+            self.say("通った検査: " + " / ".join(d.passed_checks))
         self.say("次の一手:")
         for rec in d.recommendations:
             self.say(f"- {rec}")
         for lim in d.limitations:
-            self.say(f"限界: {lim}")
+            self.say(f"ダンプ外の条件: {lim}")
         report = Path(dump + ".diagnosis.json")
         report.write_text(dg.diagnosis_to_json(d), encoding="utf-8")
         self.say(f"診断レポート: {report}")

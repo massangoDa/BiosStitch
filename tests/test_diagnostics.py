@@ -1,4 +1,5 @@
 """Dump-only diagnosis tests on synthetic images."""
+import lzma
 import struct
 import sys
 import uuid
@@ -33,41 +34,140 @@ def healthy() -> bytearray:
     # Fill ME/BIOS with code-like data so FF ratios are realistic.
     img[0x10000:0x400000] = (bytes(range(256)) * 0x4000)[:0x3F0000]
     img[0x400000:0x700000] = (bytes(range(255, -1, -1)) * 0x4000)[:0x300000]
-    # ME: $FPT with one sane entry + $MN2
+    # ME (CSME11): $FPT at +0x10, FTPR with $CPD manifest, MFS, placeholders
     me = 0x10000
-    img[me:me + 4] = b"$FPT"
-    struct.pack_into("<I", img, me + 4, 1)          # one partition
-    entry = me + 32
-    img[entry:entry + 4] = b"FTPR"
-    struct.pack_into("<II", img, entry + 8, 0x1000, 0x10000)
-    img[me + 0x1000:me + 0x1004] = b"$MN2"
-    # BIOS: one NVRAM FV with one FFS file, rest FF
+    fpt = me + 0x10
+    img[fpt:fpt + 4] = b"$FPT"
+    struct.pack_into("<I", img, fpt + 4, 4)          # partitions
+    img[fpt + 8] = 0x20                              # header version
+    img[fpt + 9] = 0x10                              # entry version
+    img[fpt + 0x0A] = 0x20                           # header length
+    entries = [("FTPR", 0x1000, 0x20000, 0),
+               ("MFS ", 0x21000, 0x40000, 0),
+               ("DLMP", 0, 0, 0),                    # placeholder: normal
+               ("XXXX", 0x999000, 0x1000, 0xFF000000)]  # invalid: skip
+    for i, (name, off, size, flags) in enumerate(entries):
+        e = fpt + 0x20 + i * 0x20
+        img[e:e + 32] = b"\x00" * 32
+        img[e:e + 4] = name.encode()
+        struct.pack_into("<I", img, e + 4, 0xFFFFFFFF)  # owner
+        struct.pack_into("<II", img, e + 8, off, size)
+        struct.pack_into("<I", img, e + 0x1C, flags)
+    # FTPR $CPD with manifest + ptt + fitc.cfg entries
+    ftpr = me + 0x1000
+    img[ftpr:ftpr + 4] = b"$CPD"
+    struct.pack_into("<I", img, ftpr + 4, 3)
+    img[ftpr + 8] = 1
+    img[ftpr + 9] = 1
+    img[ftpr + 0x0A] = 0x10
+    img[ftpr + 0x0C:ftpr + 0x10] = b"FTPR"
+    cpd_entries = [("FTPR.man", 0x1000, 0x400), ("ptt", 0x2000, 0x100),
+                   ("fitc.cfg", 0x3000, 0x100)]
+    for i, (name, off, size) in enumerate(cpd_entries):
+        e = ftpr + 0x10 + i * 0x18
+        img[e:e + 24] = b"\x00" * 24
+        img[e:e + len(name)] = name.encode()
+        struct.pack_into("<II", img, e + 0x0C, off, size)
+    man = ftpr + 0x1000
+    img[man:man + 0x400] = b"\x00" * 0x400
+    struct.pack_into("<I", img, man + 8, 0x10000)    # header version R1
+    struct.pack_into("<I", img, man + 0x10, 0x8086)  # VEN_ID
+    img[man + 0x1C:man + 0x20] = b"$MN2"
+    struct.pack_into("<HHHH", img, man + 0x24, 11, 8, 50, 3425)
+    # MFS volume header, Consumer dictionary, runtime data present
+    mfs = me + 0x21000
+    struct.pack_into("<I", img, mfs, 0x877855AA)
+    img[mfs + 4] = 0x0A
+    # Identity strings
+    ident = b"Dell Inc. Inspiron 5370 BIOS Version 1.22.0\x00"
+    img[0x500000:0x500000 + len(ident)] = ident
+    # BIOS: FFS2 FV with one FFS file holding an LZMA section
     fv = 0x700000
     fv_size = 0x10000
     guid = uuid.UUID("8c8ce578-8a3d-4f1c-9935-896185c32dd3")
+    img[fv:fv + fv_size] = b"\xff" * fv_size
     img[fv + 16:fv + 32] = guid.bytes_le
     struct.pack_into("<Q", img, fv + 32, fv_size)
     img[fv + 40:fv + 44] = b"_FVH"
+    struct.pack_into("<I", img, fv + 44, 0x800)      # erase polarity FF
     struct.pack_into("<H", img, fv + 48, 0x48)
-    # block map: one block
     struct.pack_into("<II", img, fv + 56, fv_size // 0x1000, 0x1000)
-    # FV header checksum: 16-bit word sum == 0
     header = bytearray(img[fv:fv + 0x48])
     struct.pack_into("<H", header, 50, 0)
     total = sum(struct.unpack("<36H", header)) & 0xFFFF
     struct.pack_into("<H", img, fv + 50, (-total) & 0xFFFF)
-    # FFS file
+    # Inner section stream: UI section, LZMA-compressed
+    ui_name = "TestModule\x00".encode("utf-16-le")
+    ui = struct.pack("<I", 4 + len(ui_name))[:3] + b"\x15" + ui_name
+    ui += b"\x00" * (-len(ui) % 4)
+    comp = lzma.compress(ui, format=lzma.FORMAT_ALONE)
+    sec_size = 0x18 + len(comp)
+    section = bytearray(sec_size)
+    section[0:3] = sec_size.to_bytes(3, "little")
+    section[3] = 0x02
+    section[4:20] = uuid.UUID(
+        "ee4e5898-3914-4259-9d6e-dc7bd79403cf").bytes_le
+    struct.pack_into("<HH", section, 20, 0x18, 0x0001)
+    section[0x18:] = comp
     ffs = fv + 0x48
+    file_size = 24 + len(section)
+    img[ffs:ffs + 24] = b"\x00" * 24
     img[ffs:ffs + 16] = uuid.UUID(int=12345).bytes_le
-    img[ffs + 18] = 0x0B
-    struct.pack_into("<I", img, ffs + 20, 0x200)
-    img[ffs + 23] = 0xF8
-    body = b"Service Tag: ABC1234\x00"
-    img[ffs + 24:ffs + 24 + len(body)] = body
-    # FIT + reset vector at the very top
+    img[ffs + 0x12] = 0x07                           # DXE driver
+    img[ffs + 0x13] = 0x40                           # data checksum present
+    img[ffs + 0x14:ffs + 0x17] = file_size.to_bytes(3, "little")
+    img[ffs + 0x17] = 0xF8                           # valid state
+    img[ffs + 24:ffs + file_size] = section
+    img[ffs + 0x11] = (-sum(section)) & 0xFF
+    h = bytearray(img[ffs:ffs + 24])
+    h[0x10] = 0
+    h[0x11] = 0
+    h[0x17] = 0
+    img[ffs + 0x10] = (-sum(h)) & 0xFF
+    # NVRAM FV with EDK2 variable store: SecureBoot on, PK enrolled
+    nv = 0x710000
+    img[nv:nv + fv_size] = b"\xff" * fv_size
+    img[nv + 16:nv + 32] = uuid.UUID(
+        "fff12b8d-7696-4c8b-a985-2747075b4f50").bytes_le
+    struct.pack_into("<Q", img, nv + 32, fv_size)
+    img[nv + 40:nv + 44] = b"_FVH"
+    struct.pack_into("<I", img, nv + 44, 0x800)
+    struct.pack_into("<H", img, nv + 48, 0x48)
+    struct.pack_into("<II", img, nv + 56, fv_size // 0x1000, 0x1000)
+    header = bytearray(img[nv:nv + 0x48])
+    struct.pack_into("<H", header, 50, 0)
+    total = sum(struct.unpack("<36H", header)) & 0xFFFF
+    struct.pack_into("<H", img, nv + 50, (-total) & 0xFFFF)
+    store = nv + 0x48
+    img[store:store + 16] = uuid.UUID(
+        "ddcf3616-3275-4164-98b6-fe85707ffe7d").bytes_le
+    struct.pack_into("<I", img, store + 0x10, fv_size - 0x48)
+    img[store + 0x14] = 0x5A
+    img[store + 0x15] = 0xFE
+    pos = store + 0x1C
+    global_guid = uuid.UUID("8be4df61-93ca-11d2-aa0d-00e098032b8c")
+    pk_list = bytearray(28 + 16 + 8)
+    pk_list[0:16] = uuid.UUID(
+        "a5c059a1-94e4-4aa7-87b5-ab155c2bf072").bytes_le
+    struct.pack_into("<III", pk_list, 16, len(pk_list), 0, 24)
+    for name, blob in (("SecureBoot", b"\x01"), ("SetupMode", b"\x00"),
+                       ("PK", bytes(pk_list))):
+        name_b = (name + "\x00").encode("utf-16-le")
+        img[pos:pos + 32] = b"\x00" * 32
+        img[pos:pos + 2] = b"\xaa\x55"
+        img[pos + 2] = 0x3F
+        struct.pack_into("<III", img, pos + 4, 0x07, len(name_b), len(blob))
+        img[pos + 0x10:pos + 0x20] = global_guid.bytes_le
+        img[pos + 32:pos + 32 + len(name_b)] = name_b
+        img[pos + 32 + len(name_b):pos + 32 + len(name_b) + len(blob)] = blob
+        pos += (32 + len(name_b) + len(blob) + 3) & ~3
+    # FIT (header only) + reset vector at the very top
     fit = SIZE - 0x100
+    img[fit:fit + 16] = b"\x00" * 16
     img[fit:fit + 8] = b"_FIT_   "
-    struct.pack_into("<I", img, fit + 8, 1)
+    img[fit + 8:fit + 11] = (1).to_bytes(3, "little")
+    struct.pack_into("<H", img, fit + 12, 0x0100)
+    img[fit + 14] = 0x00
     struct.pack_into("<I", img, SIZE - 0x40,
                      0x100000000 - (SIZE - fit))
     img[SIZE - 16] = 0xE9

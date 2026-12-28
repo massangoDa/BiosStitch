@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import bios_builder as bb
+import deep_checks as dc
 
 SEVERITY_ORDER = {"致命": 0, "重大": 1, "注意": 2, "情報": 3}
 COMMON_CHIP_SIZES = {1 << n for n in range(20, 27)}  # 1..64 MiB
@@ -58,6 +59,8 @@ class Diagnosis:
     regions: list[RegionHealth] = field(default_factory=list)
     recommendations: list[str] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
+    details: dict = field(default_factory=dict)
+    passed_checks: list[str] = field(default_factory=list)
 
 
 def entropy(data: bytes) -> float:
@@ -92,7 +95,8 @@ def _ffs_files(data: bytes, fv: bb.Fv):
     return out
 
 
-def diagnose(path: str | Path) -> Diagnosis:
+def diagnose(path: str | Path, second_path: str | Path | None = None,
+             official_path: str | Path | None = None) -> Diagnosis:
     data = Path(path).read_bytes()
     findings: list[Finding] = []
 
@@ -149,10 +153,17 @@ def diagnose(path: str | Path) -> Diagnosis:
             base = (flreg & 0x7FFF) << 12
             limit = (((flreg >> 16) & 0x7FFF) << 12) | 0xFFF
             if base <= limit and limit >= len(data):
-                add("重大", "Descriptor", frba + i * 4,
-                    f"{bb.REGION_NAMES.get(i, i)} regionがファイル範囲外を指す",
-                    f"base={base:#x} limit={limit:#x} file={len(data):#x}",
-                    "ダンプが途中で切れているか、Descriptorが壊れている")
+                essential = i in (0, 1, 2, 3)  # Descriptor/BIOS/ME/GbE
+                if essential or base < len(data):
+                    add("重大", "Descriptor", frba + i * 4,
+                        f"{bb.REGION_NAMES.get(i, i)} regionがファイル範囲外を指す",
+                        f"base={base:#x} limit={limit:#x} file={len(data):#x}",
+                        "ダンプが途中で切れているか、Descriptorが壊れている")
+                else:
+                    add("情報", "Descriptor", frba + i * 4,
+                        f"{bb.REGION_NAMES.get(i, i)} regionは範囲外宣言（未使用）",
+                        f"base={base:#x} limit={limit:#x}",
+                        "任意regionの範囲外宣言は未使用の印で、破損ではない")
         ordered = sorted(regions, key=lambda r: r.base)
         for prev, cur in zip(ordered, ordered[1:]):
             if cur.base < prev.end:
@@ -189,38 +200,12 @@ def diagnose(path: str | Path) -> Diagnosis:
             chunk.count(0) / len(chunk) if chunk else 0,
             round(entropy(chunk[::max(1, len(chunk) // (1 << 18))]), 3), status))
 
-    # ---------------------------------------------------------- ME
-    if me_region and bb.ff_ratio(data[me_region.base:me_region.end]) < 1.0:
-        me = data[me_region.base:me_region.end]
-        fpt = me.find(b"$FPT", 0, 0x1000)
-        if fpt < 0:
-            add("重大", "ME/CSME", me_region.base, "MEパーティションテーブル($FPT)なし",
-                "ME region先頭付近に署名が無い。ME破損か、TXE等の別構成",
-                "ME Analyzer等で版数確認。合う版の未構成MEへの差し替えを検討")
-        else:
-            num = struct.unpack_from("<I", me, fpt + 4)[0] if fpt + 8 <= len(me) else 0
-            add("情報", "ME/CSME", me_region.base + fpt, "$FPTあり",
-                f"パーティション数フィールド={num}",
-                "版数・SKU・構成済み/未構成はME Analyzerで確認（ここでは判定しない）")
-            # FPT entries: 32 bytes each after 32-byte header (name,offset,size...)
-            bad = 0
-            for i in range(min(num, 64)):
-                e = fpt + 32 + i * 32
-                if e + 32 > len(me):
-                    bad += 1
-                    break
-                name = me[e:e + 4]
-                off, size = struct.unpack_from("<II", me, e + 8)
-                if name.strip(b"\x00\xff") and (off + size > len(me) or size == 0):
-                    bad += 1
-            if bad:
-                add("重大", "ME/CSME", me_region.base + fpt,
-                    "MEパーティション表に範囲外エントリ",
-                    f"異常エントリ{bad}件", "ME region破損の疑い。クリーンME化を検討")
-        if b"$MN2" not in me[:0x100000]:
-            add("注意", "ME/CSME", me_region.base, "MEマニフェスト($MN2)が先頭1MiBに無い",
-                "構成によっては正常な場合もある",
-                "ME Analyzerで確認してから判断する")
+    # ---------------------------------------------------------- ME (deep)
+    details: dict = {}
+    deep_findings: list[dc.DeepFinding] = []
+    details["identity"] = dc.check_identity(data, deep_findings)
+    if me_region:
+        details["me"] = dc.check_me(data, me_region, deep_findings)
 
     # ---------------------------------------------------------- GbE
     if gbe_region and gbe_region.size >= 0x80:
@@ -261,21 +246,15 @@ def diagnose(path: str | Path) -> Diagnosis:
                     add("重大", "BIOS/FV", fv.offset, "FVヘッダチェックサム不一致",
                         f"GUID={fv.guid} 合計={total:#06x}（期待0）",
                         "このFVが壊れている。公式側の同FVと比較する")
-            files = _ffs_files(data, fv)
+            files = [] if fv.guid == dc.NV_FV_GUID else _ffs_files(data, fv)
             errs = [f for f in files if f[0] == "error"]
             real = [f for f in files if f[0] == "file"]
             for _, off, msg in errs:
                 add("重大", "BIOS/FFS", off, "FFSファイル構造が壊れている", msg,
                     "このFV内のファイル列が途中で破損。公式FVで置き換えを検討")
-            erased_state = [f for f in real if f[5] not in (0xF8, 0xFF, 0xFE, 0xFC)]
-            if erased_state:
-                add("注意", "BIOS/FFS", erased_state[0][1],
-                    "FFSファイルの状態バイトが通常と違う",
-                    f"{len(erased_state)}件（例 state={erased_state[0][5]:#04x}）",
-                    "更新途中で電源が落ちた痕跡の可能性")
             label = bb.KNOWN_FV_GUIDS.get(fv.guid, "FV")
             fv_ff = bb.ff_ratio(data[fv.offset:fv.end])
-            if label in ("NVRAM", "VariableStore"):
+            if label == "NVRAM":
                 if fv_ff < 0.02:
                     add("重大", "NVRAM", fv.offset, "NVRAMがほぼ満杯",
                         f"FF率{fv_ff:.1%}。変数ストア溢れで起動しないことがある",
@@ -314,35 +293,71 @@ def diagnose(path: str | Path) -> Diagnosis:
             add("注意", "ブートブロック", top - 16, "リセットベクタが通常と違う",
                 f"末尾16バイト={rv.hex()}",
                 "公式イメージの末尾と比較する")
-        fit_ptr = struct.unpack_from("<I", data, top - 0x40)[0]
-        fit_off = len(data) - (0x100000000 - fit_ptr) if fit_ptr > 0xFF000000 else -1
-        if 0 <= fit_off < len(data) - 16 and data[fit_off:fit_off + 8] == b"_FIT_   ":
-            count = struct.unpack_from("<I", data, fit_off + 8)[0] & 0xFFFFFF
-            add("情報", "FIT", fit_off, "FITテーブルあり",
-                f"エントリ数フィールド={count}（Boot Guard/マイクロコード表）",
-                "Boot Guard有効機では署名の合わないBIOS regionは起動しない")
-        elif fit_ptr not in (0, 0xFFFFFFFF):
-            add("注意", "FIT", top - 0x40, "FITポインタが指す先に署名なし",
-                f"ポインタ={fit_ptr:#010x}",
-                "FIT破損か、FITを使わない構成。公式と比較する")
+    details["ffs"] = dc.check_ffs(data, fvs, deep_findings)
+    details["nvram"] = dc.check_nvram(data, deep_findings)
+    details["nvar"] = dc.check_nvar(data, deep_findings)
+    details["ff_holes"] = dc.check_ff_holes(data, bios_region, fvs,
+                                            deep_findings)
+    details["boot_guard"] = dc.check_boot_guard(data, deep_findings)
+    for df in deep_findings:
+        add(df.severity, df.area, df.offset, df.title, df.detail,
+            df.recommendation)
 
-    # ---------------------------------------------------------- identity / strings
+    # ---------------------------------------------------------- identity data
     protected = bb.find_protected(data, b"", None, regions, fvs)
     for p in protected:
         if p.confidence == "高":
             add("情報", "個体情報", p.offset, f"{p.kind} を検出",
                 f"{p.preview}（{p.size}B）", "合成時は自動保護される")
-    for vendor in (b"Dell", b"HP", b"Lenovo", b"American Megatrends",
-                   b"Insyde", b"Phoenix", b"ASUS", b"Acer", b"MSI", b"Gigabyte"):
-        if vendor in data:
-            add("情報", "文字列", data.find(vendor),
-                f"ベンダ文字列 {vendor.decode()} あり", "", "")
-            break
     dates = re.findall(rb"(?:0[1-9]|1[0-2])/(?:0[1-9]|[12][0-9]|3[01])/(?:19|20)\d\d", data)
     if dates:
         add("情報", "文字列", None, "日付文字列あり",
             ", ".join(sorted({d.decode() for d in dates})[:5]),
             "BIOSビルド日の目安")
+
+    # ---------------------------------------------------------- comparisons
+    if second_path:
+        second = Path(second_path).read_bytes()
+        if bb.sha256(second) == bb.sha256(data):
+            add("情報", "2回読み", None, "2回読みSHA-256一致",
+                f"{bb.sha256(data)[:16]}…", "読み出しは安定している")
+            details["second_read"] = "match"
+        else:
+            diffs = [i for i, (a, b) in enumerate(zip(data, second)) if a != b]
+            add("重大", "2回読み", diffs[0] if diffs else None,
+                "2回読みが一致しない",
+                f"サイズ {len(data)} vs {len(second)}、"
+                f"差分{len(diffs)}バイト"
+                + (f"、最初は{diffs[0]:#x}" if diffs else ""),
+                "接触・電圧・クリップを確認して読み直す。"
+                "一致するまで書き込み判断に使わない")
+            details["second_read"] = f"diff {len(diffs)} bytes"
+    if official_path:
+        try:
+            analysis = bb.analyze(path, official_path)
+            details["official_classification"] = analysis.classification
+            for seg in analysis.segments:
+                if seg.official_offset is None or seg.diff_ratio is None:
+                    continue
+                if seg.kind == "fv" and seg.protected:
+                    add("情報", "公式比較", seg.dump_offset,
+                        f"{seg.name.strip()} は公式と違う（想定内）",
+                        f"差分{seg.diff_ratio:.2%}",
+                        "NVRAM/個体情報は違って当たり前")
+                elif seg.kind in ("region", "fv") and seg.diff_ratio > 0.001 \
+                        and seg.name.strip() not in ("ME/CSME", "GbE",
+                                                     "Descriptor"):
+                    add("注意", "公式比較", seg.dump_offset,
+                        f"{seg.name.strip()} が公式と違う",
+                        f"差分{seg.diff_ratio:.2%}",
+                        "同版の公式なら破損か改変。版数違いなら正常")
+                elif seg.diff_ratio <= 0.001:
+                    add("情報", "公式比較", seg.dump_offset,
+                        f"{seg.name.strip()} は公式とほぼ一致",
+                        f"差分{seg.diff_ratio:.2%}", "")
+        except Exception as e:  # noqa: BLE001
+            add("注意", "公式比較", None, "公式ファイルと比較できない",
+                str(e), "展開済みregionファイルか確認する")
 
     # ---------------------------------------------------------- verdict
     findings.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.offset or 0))
@@ -351,13 +366,13 @@ def diagnose(path: str | Path) -> Diagnosis:
         score -= {"致命": 40, "重大": 20, "注意": 5, "情報": 0}[f.severity]
     score = max(score, 0)
     if any(f.severity == "致命" for f in findings):
-        verdict = "致命的な破損あり（このままでは起動しない可能性が高い）"
+        verdict = "異常あり（致命的。このままでは起動しない可能性が高い）"
     elif any(f.severity == "重大" for f in findings):
-        verdict = "破損の疑いが強い"
+        verdict = "異常あり（破損の疑いが強い）"
     elif any(f.severity == "注意" for f in findings):
-        verdict = "要注意（構造は概ね読めるが疑わしい箇所あり）"
+        verdict = "要注意（異常未検出だが疑わしい箇所あり）"
     else:
-        verdict = "構造上は正常に見える（起動保証ではない）"
+        verdict = "異常未検出（通った検査は下記。起動保証ではない）"
 
     recs: list[str] = []
     for f in findings:
@@ -373,11 +388,16 @@ def diagnose(path: str | Path) -> Diagnosis:
         verdict=verdict, score=score, findings=findings, regions=health,
         recommendations=recs,
         limitations=[
-            "ダンプ単体では、機種・版数の一致、Boot Guard署名、MEの構成状態、"
-            "パスワードやBitLocker/PTTの状態は判定できない",
-            "圧縮FV内部の破損は、展開しないと見えない場合がある",
-            "「正常に見える」は起動保証ではない。2回読んで一致したダンプで判定すること",
-        ])
+            "Boot Guardの強制有無と信頼の起点はPCHヒューズ側にあり、"
+            "ダンプからは署名チェーンの内部整合までしか判定できない",
+            "BitLockerの有効状態はディスク側の情報。ここではPTT/TPM状態が"
+            "消える操作かどうかを判定している",
+            "BIOSパスワードの値そのものは表示しない（有無の根拠のみ）",
+            "2回読んで一致したダンプで判定すること",
+        ],
+        details=details,
+        passed_checks=sorted({f.title for f in findings
+                              if f.severity == "情報"}))
 
 
 def diagnosis_to_json(d: Diagnosis) -> str:
@@ -398,8 +418,11 @@ def format_diagnosis(d: Diagnosis) -> str:
             lines.append(f"    {f.detail}")
         if f.recommendation and f.severity != "情報":
             lines.append(f"    → {f.recommendation}")
+    if d.passed_checks:
+        lines.append("通った検査:")
+        lines += [f"  - {c}" for c in d.passed_checks]
     lines.append("次の一手:")
     lines += [f"  - {r}" for r in d.recommendations]
-    lines.append("限界:")
+    lines.append("ダンプ外の条件:")
     lines += [f"  - {r}" for r in d.limitations]
     return "\n".join(lines)

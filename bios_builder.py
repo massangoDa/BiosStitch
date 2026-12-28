@@ -42,9 +42,10 @@ LABEL_RE = re.compile(
     rb"asset\s*tag|uuid|mac\s*address)\W{0,24}([A-Za-z0-9][A-Za-z0-9\-]{5,35})"
 )
 KNOWN_FV_GUIDS = {
-    "8c8ce578-8a3d-4f1c-9935-896185c32dd3": "NVRAM",
-    "fff12b8d-7696-4c8b-a985-2747075b4f50": "VariableStore",
-    "a76d809b-02e1-4fc0-9a2d-9c9a6a0a6a6a": "FV",
+    # 8C8CE578 is the FFS2 file-system GUID, not NVRAM.
+    "8c8ce578-8a3d-4f1c-9935-896185c32dd3": "FFS2 FV",
+    "5473c07a-3dcb-4dca-bd6f-1e9689e7349a": "FFS3 FV",
+    "fff12b8d-7696-4c8b-a985-2747075b4f50": "NVRAM",
 }
 
 
@@ -476,7 +477,7 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
             if o_off < 0 or o_off + fv.size > len(official):
                 continue
             identity = (
-                KNOWN_FV_GUIDS.get(fv.guid) in ("NVRAM", "VariableStore")
+                KNOWN_FV_GUIDS.get(fv.guid) == "NVRAM"
                 or any(fv.offset <= p.offset < fv.end for p in a.protected)
             )
             d = diff_ratio(dump[fv.offset:fv.end], official[o_off:o_off + fv.size])
