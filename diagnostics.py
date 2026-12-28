@@ -294,8 +294,9 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
                 f"末尾16バイト={rv.hex()}",
                 "公式イメージの末尾と比較する")
     details["ffs"] = dc.check_ffs(data, fvs, deep_findings)
-    details["nvram"] = dc.check_nvram(data, deep_findings)
     details["nvar"] = dc.check_nvar(data, deep_findings)
+    details["nvram"] = dc.check_nvram(
+        data, deep_findings, nvar_present=details["nvar"]["entries"] > 0)
     details["ff_holes"] = dc.check_ff_holes(data, bios_region, fvs,
                                             deep_findings)
     details["boot_guard"] = dc.check_boot_guard(data, deep_findings)

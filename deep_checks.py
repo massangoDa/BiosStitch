@@ -614,7 +614,8 @@ def _parse_vss(data: bytes, start: int, auth: bool):
     return variables, "clean" if data[pos:end].strip(b"\xff") == b"" else "corrupt"
 
 
-def check_nvram(data: bytes, findings: list[DeepFinding]) -> dict:
+def check_nvram(data: bytes, findings: list[DeepFinding],
+                nvar_present: bool = False) -> dict:
     info: dict = {"stores": 0, "live_variables": 0}
     stores = []
     for guid_text, auth in ((VSS_AUTH, True), (VSS_NONAUTH, False)):
@@ -632,10 +633,12 @@ def check_nvram(data: bytes, findings: list[DeepFinding]) -> dict:
         # Fallback evidence: variable names in UTF-16.
         found = [n for n in ("SecureBoot", "SetupMode", "PK", "KEK")
                  if n.encode("utf-16-le") in data]
-        _f(findings, "注意", "NVRAM", None,
+        _f(findings, "情報" if nvar_present else "注意", "NVRAM", None,
            "EDK2形式の変数ストアが見つからない",
            ("変数名の痕跡: " + ", ".join(found)) if found else
+           "AMI NVAR形式として別途走査済み" if nvar_present else
            "ベンダ独自形式（AMI NVAR/Insyde等）の可能性",
+           "" if nvar_present else
            "NVRAM初期化の判断は公式側との比較で行うこと")
         return info
 
@@ -800,6 +803,18 @@ def _rsa_pkcs1_verify(ks: dict, signed: bytes) -> bool | None:
     return em == expected
 
 
+def _verify_variants(ks: dict, variants: dict[str, bytes]):
+    """Try signed-data range variants; return (result, matched_name)."""
+    results = {name: _rsa_pkcs1_verify(ks, blob)
+               for name, blob in variants.items()}
+    for name, result in results.items():
+        if result is True:
+            return True, name
+    if all(r is None for r in results.values()):
+        return None, ""
+    return False, ""
+
+
 def _key_hash_candidates(ks: dict) -> dict[str, bytes]:
     mod, exp = ks["modulus"], struct.pack("<I", ks["exponent"])
     return {
@@ -867,7 +882,10 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
             off, blob = component(e)
             if off is None or len(blob) < 0x20:
                 _f(findings, "重大", "Boot Guard", e["offset"],
-                   "Startup ACMの配置が範囲外", f"addr={e['addr']:#x}",
+                   "Startup ACMの配置が範囲外",
+                   f"FIT addr={e['addr']:#x} size={e['size']:#x} "
+                   f"ダンプ内換算={_phys_to_off(data, e['addr'] & 0xFFFFFFFF):#x} "
+                   f"ダンプサイズ={len(data):#x}",
                    "FIT/ACM破損の疑い")
             else:
                 mtype, = struct.unpack_from("<H", blob, 0)
@@ -901,6 +919,8 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
             _, bpkey_digest, after = parsed
             ks = _parse_key_sig(blob, after)
             signed = blob[:after]
+            signed_variants = {"KM本体（鍵構造の手前まで）": signed,
+                               "KM全体": blob}
         elif struct_ver == 0x21:
             ks_off = struct.unpack_from("<H", blob, 0x0C)[0]
             # Hash entries from 0x18: usage u64 + hash struct.
@@ -915,17 +935,21 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
                     bpkey_digest = digest
             ks = _parse_key_sig(blob, ks_off)
             signed = blob[:ks_off]
+            signed_variants = {"KeySignatureOffsetまで": signed}
         else:
             _f(findings, "注意", "Boot Guard", off,
                "未知のKey Manifest版数", f"StructVersion={struct_ver:#04x}", "")
             continue
         if ks:
-            result = _rsa_pkcs1_verify(ks, signed)
+            result, matched_range = _verify_variants(ks, signed_variants)
             info["km_self_signature"] = result
             _f(findings,
                "情報" if result else "重大" if result is False else "注意",
                "Boot Guard", off, "Key Manifest自己署名",
-               {True: "検証成功（内部整合）", False: "検証失敗",
+               {True: f"検証成功（内部整合、範囲={matched_range}）",
+                False: f"検証失敗（鍵{ks['key_bits']}bit "
+                       f"方式={ks['sig_scheme']:#06x} "
+                       f"ハッシュ={ks['hash_alg']:#06x}）",
                 None: "未対応の署名方式"}[result],
                "署名が壊れている。Verified Boot有効機では起動しない"
                if result is False else
@@ -949,11 +973,14 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
         if struct_ver == 0x10:
             ks = _parse_key_sig(blob, pmsg + 12)
             signed = blob[:pmsg + 12]
+            signed_variants = {"__PMSG__ヘッダまで": signed,
+                               "__PMSG__の手前まで": blob[:pmsg]}
         else:
             ks_off = struct.unpack_from("<H", blob, 0x0C)[0] \
                 if len(blob) >= 0x0E else 0
             ks = _parse_key_sig(blob, ks_off) if ks_off else None
             signed = blob[:ks_off] if ks_off else b""
+            signed_variants = {"KeySignatureOffsetまで": signed}
         if not ks:
             _f(findings, "注意", "Boot Guard", off,
                "BPM署名構造を解析できない",
@@ -969,12 +996,15 @@ def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
                ("一致: " + ", ".join(matched)) if matched else "不一致",
                "" if matched else
                "KMとBPMの組み合わせが違う。Verified Boot有効機では起動しない")
-        result = _rsa_pkcs1_verify(ks, signed)
+        result, matched_range = _verify_variants(ks, signed_variants)
         info["bpm_signature"] = result
         _f(findings,
            "情報" if result else "重大" if result is False else "注意",
            "Boot Guard", off, "Boot Policy Manifest署名",
-           {True: "検証成功（内部整合）", False: "検証失敗",
+           {True: f"検証成功（内部整合、範囲={matched_range}）",
+            False: f"検証失敗（鍵{ks['key_bits']}bit "
+                   f"方式={ks['sig_scheme']:#06x} "
+                   f"ハッシュ={ks['hash_alg']:#06x}）",
             None: "未対応の署名方式"}[result],
            "署名が壊れている。Verified Boot有効機では起動しない"
            if result is False else "")

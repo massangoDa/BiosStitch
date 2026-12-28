@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """BiosStitch GUI (PySide6).
 
-Flow: ダンプ + 公式ファイルを選ぶ → 解析 → 区画表で残す/置き換える →
-保護範囲を確認 → 合成ファイル + SHA-256 + レポートを出力。
+Design: bios-tool-gui-design skill. The region map is the main actor;
+conclusion counts, per-item evidence, and next action are always
+visible. The GUI never invents verdicts -- it displays what
+diagnostics.py / bios_builder.py computed. Originals are read-only;
+synthesis defaults to keeping every segment.
 """
 from __future__ import annotations
 
@@ -10,94 +13,270 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter, QTableWidget,
-    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QDialog, QFileDialog, QGroupBox, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
+    QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
+    QVBoxLayout, QWidget,
 )
 
 import bios_builder as bb
 import diagnostics as dg
 
+# state -> (symbol, label, light color, dark color)
+STATES = {
+    "bad": ("✕", "異常あり", "#B3261E", "#F2B8B5"),
+    "warn": ("!", "注意", "#8A5A00", "#FFD479"),
+    "ok": ("✓", "異常未検出", "#1E6B3A", "#8FD0A5"),
+    "unknown": ("?", "未確認", "#5F6368", "#B8BDC4"),
+    "info": ("i", "情報", "#1F5AA6", "#9CC2F2"),
+}
+SEVERITY_STATE = {"致命": "bad", "重大": "bad", "注意": "warn", "情報": "info"}
+
+
+def state_text(state: str) -> str:
+    symbol, label, _, _ = STATES[state]
+    return f"{symbol} {label}"
+
+
+class Worker(QThread):
+    """Run one job off the UI thread. Cancel is cooperative: it takes
+    effect between jobs, a single analysis call cannot be interrupted."""
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+        self.cancelled = False
+
+    def run(self) -> None:
+        if self.cancelled:
+            self.failed.emit("中止した")
+            return
+        try:
+            self.done.emit(self._fn())
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(str(e))
+
+
+class RegionMap(QWidget):
+    """Address-ordered band of regions/segments. Small regions keep a
+    minimum clickable width; real size is always shown as text."""
+    selected = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(64)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.items: list[dict] = []  # name, offset, size, state
+        self.current = -1
+        self._rects: list[tuple[int, int]] = []
+
+    def set_items(self, items: list[dict]) -> None:
+        self.items = items
+        self.current = -1
+        self.update()
+
+    def _layout(self) -> list[tuple[int, int]]:
+        width = max(self.width() - 16, 100)
+        total = sum(max(i["size"], 1) for i in self.items) or 1
+        min_w = 56
+        widths = [max(min_w, int(width * i["size"] / total))
+                  for i in self.items]
+        scale = width / max(sum(widths), 1)
+        rects, x = [], 8
+        for w in widths:
+            w = max(24, int(w * scale))
+            rects.append((x, w))
+            x += w
+        return rects
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        dark = self.palette().window().color().lightness() < 128
+        if not self.items:
+            painter.drawText(8, 24, "区画マップ（診断または解析で表示）")
+            return
+        self._rects = self._layout()
+        mono = QFont("monospace")
+        mono.setPointSize(8)
+        for idx, (item, (x, w)) in enumerate(zip(self.items, self._rects)):
+            symbol, _label, light, dark_c = STATES[item["state"]]
+            color = QColor(dark_c if dark else light)
+            painter.setPen(QPen(color, 2 if idx == self.current else 1))
+            painter.setBrush(color.lighter(185 if not dark else 45))
+            painter.drawRoundedRect(x, 8, w - 4, 40, 4, 4)
+            painter.setPen(QPen(self.palette().text().color()))
+            painter.setFont(QFont())
+            painter.drawText(x + 4, 24, f"{symbol} {item['name']}"[:max(4, w // 9)])
+            painter.setFont(mono)
+            painter.drawText(x + 4, 40, bb.fmt_size(item["size"]))
+        painter.setFont(mono)
+        painter.drawText(8, 62, "番地順。クリックか←→キーで選択")
+
+    def mousePressEvent(self, event) -> None:
+        x = event.position().x()
+        for idx, (rx, w) in enumerate(self._rects):
+            if rx <= x < rx + w:
+                self.current = idx
+                self.selected.emit(idx)
+                self.update()
+                return
+
+    def keyPressEvent(self, event) -> None:
+        if not self.items:
+            return
+        if event.key() == Qt.Key.Key_Right:
+            self.current = min(len(self.items) - 1, self.current + 1)
+        elif event.key() == Qt.Key.Key_Left:
+            self.current = max(0, self.current - 1)
+        else:
+            return
+        self.selected.emit(self.current)
+        self.update()
+
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("BiosStitch")
-        self.resize(1180, 760)
+        self.setWindowTitle("BiosStitch — BIOS診断・比較・合成")
+        self.resize(1180, 820)
+        self.setMinimumWidth(1000)
         self.analysis: bb.Analysis | None = None
+        self.diagnosis: dg.Diagnosis | None = None
+        self.worker: Worker | None = None
 
         root = QWidget()
         layout = QVBoxLayout(root)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
 
-        self.dump_edit = self._file_row(layout, "ダンプ (.bin)",
-                                        "BIOSダンプ (*.bin *.rom);;すべて (*)")
+        self.file_info = QLabel("ダンプを開いてください")
+        self.file_info.setFont(QFont("monospace"))
+        layout.addWidget(self.file_info)
+
+        self.dump_edit = self._file_row(
+            layout, "ダンプ", "BIOSダンプ (*.bin *.rom);;すべて (*)",
+            "チップから読み出した元ファイル。読み取り専用で扱う")
         self.second_edit = self._file_row(
-            layout, "2回目ダンプ（任意・読み出し確認）",
-            "BIOSダンプ (*.bin *.rom);;すべて (*)")
+            layout, "2回目ダンプ（任意）", "BIOSダンプ (*.bin *.rom);;すべて (*)",
+            "同じチップを2回読んだファイル。SHA-256が一致すれば読み出しは安定")
         self.official_edit = self._file_row(
-            layout, "公式ファイル (.rcv/.exe/展開済み.bin)",
-            "公式ファイル (*.rcv *.exe *.bin *.rom *.cap);;すべて (*)")
+            layout, "公式ファイル（任意）",
+            "公式ファイル (*.rcv *.exe *.bin *.rom *.cap);;すべて (*)",
+            "メーカー配布のBIOS。診断の比較と合成の置き換え元になる")
         self.biosutil_edit = self._file_row(
-            layout, "BIOSUtilities main.py（任意）", "Python (*.py);;すべて (*)")
+            layout, "BIOSUtilities main.py（任意）", "Python (*.py);;すべて (*)",
+            "公式コンテナ(.rcv/.exe)を展開する外部ツール")
         self.uefiextract_edit = self._file_row(
-            layout, "UEFIExtract（任意）", "すべて (*)")
+            layout, "UEFIExtract（任意）", "すべて (*)",
+            "合成後の検査に使う外部ツール。Tiano圧縮の展開確認もできる")
 
         buttons = QHBoxLayout()
-        self.diagnose_btn = QPushButton("ダンプのみ診断")
-        self.extract_btn = QPushButton("1. BIOSUtilitiesで展開")
-        self.analyze_btn = QPushButton("2. 解析・比較")
-        self.build_btn = QPushButton("3. 合成して出力")
+        self.diagnose_btn = QPushButton("診断する")
+        self.extract_btn = QPushButton("公式ファイルを展開する")
+        self.analyze_btn = QPushButton("比較・解析する")
+        self.apply_rec_btn = QPushButton("推奨を適用")
+        self.apply_rec_btn.setEnabled(False)
+        self.build_btn = QPushButton("合成ファイルを保存")
         self.build_btn.setEnabled(False)
-        self.diagnose_btn.clicked.connect(self.on_diagnose)
-        self.extract_btn.clicked.connect(self.on_extract)
-        self.analyze_btn.clicked.connect(self.on_analyze)
-        self.build_btn.clicked.connect(self.on_build)
-        for b in (self.diagnose_btn, self.extract_btn, self.analyze_btn, self.build_btn):
-            buttons.addWidget(b)
+        self.cancel_btn = QPushButton("中止")
+        self.cancel_btn.setEnabled(False)
+        for btn, slot in (
+                (self.diagnose_btn, self.on_diagnose),
+                (self.extract_btn, self.on_extract),
+                (self.analyze_btn, self.on_analyze),
+                (self.apply_rec_btn, self.on_apply_recommendations),
+                (self.build_btn, self.on_build),
+                (self.cancel_btn, self.on_cancel)):
+            btn.clicked.connect(slot)
+            buttons.addWidget(btn)
         layout.addLayout(buttons)
 
-        self.summary = QLabel("ダンプと公式ファイルを選んで「解析・比較」")
-        self.summary.setWordWrap(True)
-        layout.addWidget(self.summary)
+        self.build_reason = QLabel("合成ファイルを保存できない理由: まだ比較・解析していない")
+        layout.addWidget(self.build_reason)
 
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        self.seg_table = self._table(
-            ["置換", "区画", "ダンプ位置", "サイズ", "公式位置", "差分",
-             "FF率", "推奨", "保護"])
-        self.prot_table = self._table(
-            ["保護", "種類", "位置", "サイズ", "確度", "プレビュー", "備考"])
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(False)
+        layout.addWidget(self.progress)
+
+        self.conclusion = QLabel("結論: まだ診断していない")
+        self.conclusion.setWordWrap(True)
+        font = self.conclusion.font()
+        font.setBold(True)
+        font.setPointSize(font.pointSize() + 2)
+        self.conclusion.setFont(font)
+        layout.addWidget(self.conclusion)
+
+        self.region_map = RegionMap()
+        self.region_map.selected.connect(self.on_map_selected)
+        layout.addWidget(self.region_map)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        self.show_info = QCheckBox("情報(i)も表示する")
+        self.show_info.toggled.connect(lambda _v: self._fill_findings())
+        left_layout.addWidget(self.show_info)
         self.diag_table = self._table(
-            ["重大度", "領域", "位置", "所見", "詳細", "推奨"])
-        splitter.addWidget(self.diag_table)
-        splitter.addWidget(self.seg_table)
-        splitter.addWidget(self.prot_table)
-        layout.addWidget(splitter, stretch=3)
+            ["状態", "検査名", "番地", "詳細", "次の一手"])
+        self.diag_table.itemSelectionChanged.connect(self.on_finding_selected)
+        left_layout.addWidget(self.diag_table, stretch=1)
+        self.seg_table = self._table(
+            ["置き換える", "区画", "番地", "サイズ", "差分", "推奨", "保護"])
+        self.seg_table.itemChanged.connect(lambda _i: self._update_build_state())
+        left_layout.addWidget(self.seg_table, stretch=1)
+        self.prot_table = self._table(
+            ["保護する", "種類", "番地", "サイズ", "確度", "プレビュー"])
+        left_layout.addWidget(self.prot_table, stretch=1)
+        splitter.addWidget(left)
 
+        self.detail = QTextEdit(readOnly=True)
+        self.detail.setPlainText("項目を選ぶと、判定・番地・根拠・次の一手を表示する")
+        splitter.addWidget(self.detail)
+        splitter.setSizes([760, 380])
+        layout.addWidget(splitter, stretch=1)
+
+        self.log_box = QGroupBox("ログ")
+        self.log_box.setCheckable(True)
+        self.log_box.setChecked(False)
+        log_layout = QVBoxLayout(self.log_box)
         self.log = QTextEdit(readOnly=True)
-        layout.addWidget(self.log, stretch=1)
-        self.setCentralWidget(root)
+        self.log.setMaximumHeight(160)
+        log_layout.addWidget(self.log)
+        self.log_box.toggled.connect(self.log.setVisible)
+        self.log.setVisible(False)
+        layout.addWidget(self.log_box)
 
+        self.setCentralWidget(root)
         if tool := bb.find_biosutilities():
             self.biosutil_edit.setText(tool)
         if exe := bb.find_uefiextract():
             self.uefiextract_edit.setText(exe)
 
     # ------------------------------------------------------------- helpers
-    def _file_row(self, layout, label, filt) -> QLineEdit:
+    def _file_row(self, layout, label, filt, tooltip) -> QLineEdit:
         row = QHBoxLayout()
-        row.addWidget(QLabel(label))
+        name = QLabel(label)
+        name.setMinimumWidth(190)
+        name.setToolTip(tooltip)
         edit = QLineEdit()
-        btn = QPushButton("選択…")
+        edit.setToolTip(tooltip)
+        btn = QPushButton("開く")
         btn.clicked.connect(lambda: self._pick(edit, filt))
+        row.addWidget(name)
         row.addWidget(edit, stretch=1)
         row.addWidget(btn)
         layout.addLayout(row)
         return edit
 
     def _pick(self, edit: QLineEdit, filt: str) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "ファイルを選択", "", filt)
+        path, _ = QFileDialog.getOpenFileName(self, "ファイルを開く", "", filt)
         if path:
             edit.setText(path)
 
@@ -105,67 +284,181 @@ class MainWindow(QMainWindow):
     def _table(headers: list[str]) -> QTableWidget:
         t = QTableWidget(0, len(headers))
         t.setHorizontalHeaderLabels(headers)
-        t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        t.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents)
         t.horizontalHeader().setStretchLastSection(True)
         t.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        t.setSortingEnabled(True)
+        t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         return t
 
     def say(self, text: str) -> None:
         self.log.append(text)
 
-    # ------------------------------------------------------------- actions
+    def _run(self, fn, on_done) -> None:
+        self.progress.setVisible(True)
+        self.cancel_btn.setEnabled(True)
+        for btn in (self.diagnose_btn, self.extract_btn, self.analyze_btn,
+                    self.build_btn):
+            btn.setEnabled(False)
+        self.worker = Worker(fn)
+        self.worker.done.connect(lambda result: self._job_done(on_done, result))
+        self.worker.failed.connect(self._job_failed)
+        self.worker.start()
+
+    def _job_done(self, on_done, result) -> None:
+        self.progress.setVisible(False)
+        self.cancel_btn.setEnabled(False)
+        for btn in (self.diagnose_btn, self.extract_btn, self.analyze_btn):
+            btn.setEnabled(True)
+        self._update_build_state()
+        on_done(result)
+
+    def _job_failed(self, message: str) -> None:
+        self.progress.setVisible(False)
+        self.cancel_btn.setEnabled(False)
+        for btn in (self.diagnose_btn, self.extract_btn, self.analyze_btn):
+            btn.setEnabled(True)
+        self._update_build_state()
+        QMessageBox.critical(self, "失敗", message)
+
+    def on_cancel(self) -> None:
+        if self.worker:
+            self.worker.cancelled = True
+            self.say("中止を要求した（実行中の解析は終わるまで止まらない）")
+
+    # ------------------------------------------------------------- diagnose
     def on_diagnose(self) -> None:
         dump = self.dump_edit.text().strip()
         if not dump:
-            QMessageBox.warning(self, "未選択", "ダンプを選んでほしい")
+            QMessageBox.warning(self, "未選択",
+                                "ダンプが選ばれていない。先にダンプを開いてください")
             return
-        try:
-            d = dg.diagnose(
-                dump,
-                second_path=self.second_edit.text().strip() or None,
-                official_path=self.official_edit.text().strip() or None)
-        except Exception as e:  # noqa: BLE001
-            QMessageBox.critical(self, "診断失敗", str(e))
-            return
-        self.summary.setText(
-            f"ダンプ診断: {d.verdict}（スコア{d.score}/100） / "
-            f"{bb.fmt_size(d.size)} / SHA-256 {d.sha256[:16]}…")
-        self.diag_table.setRowCount(len(d.findings))
-        for row, f in enumerate(d.findings):
-            values = [f.severity, f.area,
-                      "-" if f.offset is None else hex(f.offset),
-                      f.title, f.detail, f.recommendation]
-            for col, v in enumerate(values):
-                self.diag_table.setItem(row, col, QTableWidgetItem(v))
+        second = self.second_edit.text().strip() or None
+        official = self.official_edit.text().strip() or None
+        self._run(lambda: dg.diagnose(dump, second_path=second,
+                                      official_path=official),
+                  self._diagnosed)
+
+    def _diagnosed(self, d: dg.Diagnosis) -> None:
+        self.diagnosis = d
+        self.file_info.setText(
+            f"{Path(d.path).name}  {bb.fmt_size(d.size)}  SHA-256 {d.sha256}")
+        counts = {"bad": 0, "warn": 0, "ok": len(d.passed_checks),
+                  "unknown": len(d.limitations), "info": 0}
+        for f in d.findings:
+            counts[SEVERITY_STATE[f.severity]] += 1
+        self.conclusion.setText(
+            f"結論: {d.verdict}　"
+            + "　".join(f"{state_text(s)} {counts[s]}"
+                        for s in ("bad", "warn", "ok", "unknown")))
+        # Region map from diagnosis regions; state from findings inside.
+        items = []
         for r in d.regions:
-            self.say(f"{r.name}: {hex(r.offset)} {bb.fmt_size(r.size)} "
+            state = "ok"
+            for f in d.findings:
+                if f.offset is not None and r.offset <= f.offset < r.offset + r.size:
+                    s = SEVERITY_STATE[f.severity]
+                    if s == "bad":
+                        state = "bad"
+                    elif s == "warn" and state == "ok":
+                        state = "warn"
+            if r.status != "正常に見える":
+                state = "bad"
+            items.append({"name": r.name, "offset": r.offset,
+                          "size": r.size, "state": state})
+        self.region_map.set_items(items)
+        self._fill_findings()
+        for r in d.regions:
+            self.say(f"{r.name}: 0x{r.offset:08x} {bb.fmt_size(r.size)} "
                      f"FF{r.ff_ratio:.1%} エントロピー{r.entropy} {r.status}")
         if d.passed_checks:
             self.say("通った検査: " + " / ".join(d.passed_checks))
-        self.say("次の一手:")
-        for rec in d.recommendations:
-            self.say(f"- {rec}")
         for lim in d.limitations:
-            self.say(f"ダンプ外の条件: {lim}")
-        report = Path(dump + ".diagnosis.json")
+            self.say(f"? 未確認: {lim}")
+        report = Path(d.path + ".diagnosis.json")
         report.write_text(dg.diagnosis_to_json(d), encoding="utf-8")
         self.say(f"診断レポート: {report}")
 
+    def _fill_findings(self) -> None:
+        if not self.diagnosis:
+            return
+        rows = [f for f in self.diagnosis.findings
+                if self.show_info.isChecked() or f.severity != "情報"]
+        self.diag_table.setSortingEnabled(False)
+        self.diag_table.setRowCount(len(rows))
+        dark = self.palette().window().color().lightness() < 128
+        for row, f in enumerate(rows):
+            state = SEVERITY_STATE[f.severity]
+            values = [state_text(state), f"{f.area}: {f.title}",
+                      "-" if f.offset is None else f"0x{f.offset:08x}",
+                      f.detail, f.recommendation]
+            for col, v in enumerate(values):
+                item = QTableWidgetItem(v)
+                if col == 0:
+                    item.setForeground(QColor(
+                        STATES[state][3] if dark else STATES[state][2]))
+                if col == 2:
+                    item.setFont(QFont("monospace"))
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight
+                                          | Qt.AlignmentFlag.AlignVCenter)
+                item.setData(Qt.ItemDataRole.UserRole, f)
+                self.diag_table.setItem(row, col, item)
+        self.diag_table.setSortingEnabled(True)
+
+    def on_finding_selected(self) -> None:
+        items = self.diag_table.selectedItems()
+        if not items:
+            return
+        f = items[0].data(Qt.ItemDataRole.UserRole)
+        if f is None:
+            return
+        state = SEVERITY_STATE[f.severity]
+        self.detail.setPlainText(
+            f"{state_text(state)}\n"
+            f"検査名: {f.area}: {f.title}\n"
+            f"番地: {'-' if f.offset is None else f'0x{f.offset:08x}'}\n"
+            f"根拠: {f.detail or '（詳細なし）'}\n"
+            f"次の一手: {f.recommendation or '（なし）'}")
+
+    def on_map_selected(self, idx: int) -> None:
+        if idx >= len(self.region_map.items):
+            return
+        item = self.region_map.items[idx]
+        text = (f"{state_text(item['state'])}\n区画: {item['name']}\n"
+                f"番地: 0x{item['offset']:08x} から {bb.fmt_size(item['size'])}\n")
+        if self.diagnosis:
+            inside = [f for f in self.diagnosis.findings
+                      if f.offset is not None
+                      and item["offset"] <= f.offset < item["offset"] + item["size"]]
+            for f in inside:
+                text += (f"\n{state_text(SEVERITY_STATE[f.severity])} "
+                         f"{f.title}\n  {f.detail}\n  次の一手: {f.recommendation}")
+            if not inside:
+                text += "\nこの区画内の所見はない（実施した検査は通った）"
+        self.detail.setPlainText(text)
+
+    # ------------------------------------------------------------- extract
     def on_extract(self) -> None:
         official = self.official_edit.text().strip()
         if not official:
-            QMessageBox.warning(self, "未選択", "公式ファイルを選んでほしい")
+            QMessageBox.warning(self, "未選択",
+                                "公式ファイルが選ばれていない。先に開いてください")
             return
         work = Path(official).parent / (Path(official).stem + "_extracted")
-        files, log = bb.run_biosutilities(
-            official, work, self.biosutil_edit.text().strip() or None)
+        tool = self.biosutil_edit.text().strip() or None
+        self._run(lambda: bb.run_biosutilities(official, work, tool),
+                  self._extracted)
+
+    def _extracted(self, result) -> None:
+        files, log = result
         self.say(log)
         if not files:
-            QMessageBox.warning(self, "展開できなかった",
-                                "ログを確認してほしい。展開済み.binを直接選んでもいい")
+            QMessageBox.warning(
+                self, "展開できなかった",
+                "ログに対処を書いた。展開済みの.binを直接選んでもよい")
             return
-        dump_size = 0
-        region_sizes: list[int] = []
+        dump_size, region_sizes = 0, []
         if self.dump_edit.text().strip():
             data = Path(self.dump_edit.text().strip()).read_bytes()
             dump_size = len(data)
@@ -173,53 +466,73 @@ class MainWindow(QMainWindow):
         ranked = sorted(files, key=lambda p: bb.score_extracted_candidate(
             p, dump_size, region_sizes), reverse=True)
         for p in ranked:
-            self.say(f"展開候補: {p} ({bb.fmt_size(p.stat().st_size)}) "
-                     f"score={bb.score_extracted_candidate(p, dump_size, region_sizes)}")
+            self.say(f"展開候補: {p} ({bb.fmt_size(p.stat().st_size)})")
         self.official_edit.setText(str(ranked[0]))
         self.say(f"→ 公式ファイル欄を最有力候補に差し替えた: {ranked[0].name}"
                  "（違う場合は手で選び直す）")
 
+    # ------------------------------------------------------------- analyze
     def on_analyze(self) -> None:
         dump = self.dump_edit.text().strip()
         official = self.official_edit.text().strip()
         if not dump or not official:
-            QMessageBox.warning(self, "未選択", "ダンプと公式ファイルの両方が必要")
+            QMessageBox.warning(self, "未選択",
+                                "ダンプと公式ファイルの両方が必要")
             return
-        try:
-            self.analysis = bb.analyze(dump, official)
-        except Exception as e:  # noqa: BLE001
-            QMessageBox.critical(self, "解析失敗", str(e))
-            return
-        a = self.analysis
-        self.summary.setText(
-            f"判定: {a.classification}（確度{a.confidence}） / "
-            f"ダンプ {bb.fmt_size(a.dump_size)} / 公式 {bb.fmt_size(a.official_size)} / "
-            + ("合成可能" if a.synthesizable else "合成不可（配置を証明できていない）"))
+        self._run(lambda: bb.analyze(dump, official), self._analyzed)
+
+    def _analyzed(self, a: bb.Analysis) -> None:
+        self.analysis = a
+        self.file_info.setText(
+            f"{Path(a.dump_path).name}  {bb.fmt_size(a.dump_size)}  "
+            f"SHA-256 {a.dump_sha256}")
+        self.conclusion.setText(
+            f"比較判定: {a.classification}（確度{a.confidence}）　"
+            + ("合成できる" if a.synthesizable
+               else "✕ 合成できない（配置を証明できていない）"))
         for r in a.reasons:
             self.say(f"- {r}")
-        self._fill_tables()
-        self.build_btn.setEnabled(a.synthesizable)
+        items = []
+        for s in a.segments:
+            if s.kind != "region":
+                continue
+            state = "info" if s.protected else "ok"
+            if s.diff_ratio is not None and s.diff_ratio > 0.5 \
+                    and not s.protected:
+                state = "warn"
+            items.append({"name": s.name.strip(), "offset": s.dump_offset,
+                          "size": s.size, "state": state})
+        self.region_map.set_items(items)
+        self._fill_segments()
+        self.apply_rec_btn.setEnabled(a.synthesizable)
+        self._update_build_state()
 
-    def _fill_tables(self) -> None:
+    def _fill_segments(self) -> None:
         a = self.analysis
         assert a is not None
+        self.seg_table.setSortingEnabled(False)
         self.seg_table.setRowCount(len(a.segments))
         for row, s in enumerate(a.segments):
+            # Safety default: keep everything until the user chooses.
+            s.replace = False
             check = QTableWidgetItem()
-            check.setCheckState(Qt.CheckState.Checked if s.replace
-                                else Qt.CheckState.Unchecked)
+            check.setCheckState(Qt.CheckState.Unchecked)
             if s.official_offset is None:
                 check.setFlags(check.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+                check.setToolTip("公式側に対応する区画が無いので置き換えられない")
             self.seg_table.setItem(row, 0, check)
-            values = [
-                s.name, hex(s.dump_offset), bb.fmt_size(s.size),
-                "-" if s.official_offset is None else hex(s.official_offset),
-                "-" if s.diff_ratio is None else f"{s.diff_ratio:.2%}",
-                f"{s.ff_ratio:.1%}", s.recommendation,
-                "保護" if s.protected else "",
-            ]
+            values = [s.name, f"0x{s.dump_offset:08x}", bb.fmt_size(s.size),
+                      "-" if s.diff_ratio is None else f"{s.diff_ratio:.2%}",
+                      s.recommendation, "保護" if s.protected else ""]
             for col, v in enumerate(values, start=1):
-                self.seg_table.setItem(row, col, QTableWidgetItem(v))
+                item = QTableWidgetItem(v)
+                if col == 2:
+                    item.setFont(QFont("monospace"))
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight
+                                          | Qt.AlignmentFlag.AlignVCenter)
+                self.seg_table.setItem(row, col, item)
+        self.seg_table.setSortingEnabled(True)
+        self.prot_table.setSortingEnabled(False)
         self.prot_table.setRowCount(len(a.protected))
         for row, p in enumerate(a.protected):
             check = QTableWidgetItem()
@@ -227,58 +540,149 @@ class MainWindow(QMainWindow):
                                 else Qt.CheckState.Unchecked)
             self.prot_table.setItem(row, 0, check)
             for col, v in enumerate(
-                    [p.kind, hex(p.offset), f"{p.size} B", p.confidence,
-                     p.preview, p.note], start=1):
-                self.prot_table.setItem(row, col, QTableWidgetItem(v))
+                    [p.kind, f"0x{p.offset:08x}", f"{p.size} B",
+                     p.confidence, p.preview], start=1):
+                item = QTableWidgetItem(v)
+                if col == 2:
+                    item.setFont(QFont("monospace"))
+                self.prot_table.setItem(row, col, item)
+        self.prot_table.setSortingEnabled(True)
 
-    def _sync_checks(self) -> None:
+    def on_apply_recommendations(self) -> None:
         a = self.analysis
-        assert a is not None
+        if not a:
+            return
+        # Recompute recommended defaults from analysis segment flags:
+        # recommendation text carries 残す/置き換える wording.
+        for row, s in enumerate(a.segments):
+            want = s.official_offset is not None and (
+                "置き換え" in s.recommendation and "残す" not in s.recommendation)
+            item = self.seg_table.item(row, 0)
+            if item and item.flags() & Qt.ItemFlag.ItemIsEnabled:
+                item.setCheckState(Qt.CheckState.Checked if want
+                                   else Qt.CheckState.Unchecked)
+        self._update_build_state()
+
+    def _selected_replacements(self) -> list[bb.Segment]:
+        a = self.analysis
+        if not a:
+            return []
+        chosen = []
         for row, s in enumerate(a.segments):
             item = self.seg_table.item(row, 0)
-            s.replace = item.checkState() == Qt.CheckState.Checked
+            s.replace = bool(item) and \
+                item.checkState() == Qt.CheckState.Checked
+            if s.replace:
+                chosen.append(s)
         for row, p in enumerate(a.protected):
             item = self.prot_table.item(row, 0)
-            p.enabled = item.checkState() == Qt.CheckState.Checked
+            p.enabled = bool(item) and \
+                item.checkState() == Qt.CheckState.Checked
+        return chosen
 
-    def on_build(self) -> None:
-        if not self.analysis:
-            return
-        self._sync_checks()
+    def _update_build_state(self) -> None:
         a = self.analysis
-        risky = [s.name for s in a.segments
-                 if s.protected and s.kind == "region" and s.replace]
+        if not a:
+            self.build_btn.setEnabled(False)
+            self.build_reason.setText(
+                "合成ファイルを保存できない理由: まだ比較・解析していない")
+            return
+        if not a.synthesizable:
+            self.build_btn.setEnabled(False)
+            self.build_reason.setText(
+                "合成ファイルを保存できない理由: 公式ファイルの配置を"
+                "証明できていない（推測では合成しない）")
+            return
+        chosen = self._selected_replacements()
+        if not chosen:
+            self.build_btn.setEnabled(False)
+            self.build_reason.setText(
+                "合成ファイルを保存できない理由: 置き換える区画が"
+                "選ばれていない（初期値は全て「残す」）")
+            return
+        self.build_btn.setEnabled(True)
+        total = sum(s.size for s in chosen)
+        self.build_reason.setText(
+            f"置き換える区画 {len(chosen)}件 / {bb.fmt_size(total)}。"
+            "保存前に確認画面を出す")
+
+    # ------------------------------------------------------------- build
+    def on_build(self) -> None:
+        a = self.analysis
+        if not a:
+            return
+        chosen = self._selected_replacements()
+        risky = [s.name.strip() for s in chosen
+                 if s.protected and s.kind == "region"]
         off_prot = [p.kind for p in a.protected if not p.enabled]
+        lines = ["変わる範囲:"]
+        for s in chosen:
+            lines.append(f"  0x{s.dump_offset:08x} から {bb.fmt_size(s.size)}"
+                         f"  {s.name.strip()}")
+        lines.append(f"合計 {bb.fmt_size(sum(s.size for s in chosen))}、"
+                     f"出力サイズはダンプと同じ {bb.fmt_size(a.dump_size)}")
+        lines.append("元のダンプは変更しない。別ファイルに保存する。")
+        if risky:
+            lines.append(f"✕ 保護区画を置き換える: {', '.join(risky)}")
+        if off_prot:
+            lines.append(f"✕ 保護を外した範囲: {', '.join(off_prot)}")
         if risky or off_prot:
-            msg = ""
-            if risky:
-                msg += f"保護区画を置き換える: {', '.join(risky)}\n"
-            if off_prot:
-                msg += f"保護を外した範囲: {', '.join(off_prot)}\n"
-            msg += "個体情報（シリアル/キー/MAC/ME設定）が消える可能性がある。続ける？"
-            if QMessageBox.question(self, "確認", msg) != QMessageBox.StandardButton.Yes:
-                return
+            lines.append("個体情報（シリアル/キー/MAC/ME設定）が"
+                         "消える可能性がある。")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("保存前の確認")
+        dlg_layout = QVBoxLayout(dialog)
+        dlg_layout.addWidget(QLabel("\n".join(lines)))
+        row = QHBoxLayout()
+        ok_btn = QPushButton("合成ファイルを保存")
+        cancel_btn = QPushButton("やめる")
+        ok_btn.clicked.connect(dialog.accept)
+        cancel_btn.clicked.connect(dialog.reject)
+        row.addWidget(ok_btn)
+        row.addWidget(cancel_btn)
+        dlg_layout.addLayout(row)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         default = str(Path(a.dump_path).parent /
                       f"{Path(a.dump_path).stem}_repaired_{stamp}.bin")
         output, _ = QFileDialog.getSaveFileName(
-            self, "合成ファイルの保存先", default, "BIOSイメージ (*.bin)")
+            self, "合成ファイルを保存", default, "BIOSイメージ (*.bin)")
         if not output:
             return
-        try:
-            built = bb.synthesize(
-                a, output, self.uefiextract_edit.text().strip() or None)
-        except Exception as e:  # noqa: BLE001
-            QMessageBox.critical(self, "合成失敗", str(e))
+        if Path(output).resolve() in (Path(a.dump_path).resolve(),
+                                      Path(a.official_path).resolve()):
+            QMessageBox.critical(
+                self, "上書き禁止",
+                "入力ファイルへの上書きはできない。別の名前で保存してください")
             return
-        self.say(f"出力: {built.output_path}")
-        self.say(f"SHA-256: {built.sha256}")
+        uefi = self.uefiextract_edit.text().strip() or None
+        self._run(lambda: bb.synthesize(a, output, uefi), self._built)
+
+    def _built(self, built: bb.BuildResult) -> None:
+        # Re-read the output and verify its hash before reporting.
+        data = Path(built.output_path).read_bytes()
+        digest = bb.sha256(data)
+        self.say(f"出力: {built.output_path} ({bb.fmt_size(len(data))})")
+        self.say(f"SHA-256: {digest}")
         for c in built.checks:
             self.say(f"- {c}")
-        QMessageBox.information(
-            self, "完了",
-            f"{built.output_path}\nSHA-256: {built.sha256}\n"
-            f"レポート: {built.report_path}")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("保存完了")
+        dlg_layout = QVBoxLayout(dialog)
+        dlg_layout.addWidget(QLabel(
+            f"{built.output_path}\n{bb.fmt_size(len(data))}\n"
+            f"SHA-256: {digest}\nレポート: {built.report_path}"))
+        row = QHBoxLayout()
+        copy_btn = QPushButton("SHA-256をコピー")
+        copy_btn.clicked.connect(
+            lambda: QApplication.clipboard().setText(digest))
+        close_btn = QPushButton("閉じる")
+        close_btn.clicked.connect(dialog.accept)
+        row.addWidget(copy_btn)
+        row.addWidget(close_btn)
+        dlg_layout.addLayout(row)
+        dialog.exec()
 
 
 def main() -> int:

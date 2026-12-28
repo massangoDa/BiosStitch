@@ -642,6 +642,12 @@ def run_biosutilities(official_path: str | Path, work_dir: str | Path,
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         log = f"$ {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}\n終了コード{proc.returncode}"
+        if "ModuleNotFoundError" in proc.stderr:
+            mod = proc.stderr.rsplit("No module named ", 1)[-1].strip().strip("'\"")
+            log += (f"\n対処: BIOSUtilitiesの依存モジュール {mod} が無い。"
+                    f"Archなら `sudo pacman -S python-{mod}`、"
+                    f"それ以外は `python -m pip install --user {mod}` "
+                    "で入れてから再実行。展開済み.binを直接選んでもよい")
     except Exception as e:  # noqa: BLE001
         return [], f"BIOSUtilities実行失敗: {e}"
     after = sorted(p for p in work.rglob("*") if p.is_file() and p not in before)
