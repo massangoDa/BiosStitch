@@ -1466,8 +1466,9 @@ def select_official_full_base(a: Analysis) -> None:
     Lenovo LENV, Phoenix EVSA, ASUS SMBiosFlashData, Insyde $DMI,
     Windows keys, DMI serials, NVRAM stores...).
     """
-    if a.classification != "フルSPIイメージ":
-        raise ValueError("公式ファイルがフルSPIイメージのときだけ使える")
+    if a.classification not in ("フルSPIイメージ",
+                                "BIOS regionのみ（フル）"):
+        raise ValueError("公式ファイルがフルイメージのときだけ使える")
     for seg in a.segments:
         if seg.official_offset is None:
             continue
