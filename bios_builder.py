@@ -937,6 +937,66 @@ def find_protected(dump: bytes, official: bytes,
             add(f"{label} 候補（UTF-16）", off, len(value) * 2, "中",
                 mask(value), "ラベル近傍の文字列（UTF-16LE）")
 
+    # Identity data inside compressed sections / nested FVs: the raw
+    # dump scan above cannot see MSDM/SLIC/key strings that only exist
+    # after decompression.  Protect the containing FFS file instead.
+    try:
+        import hii_ifr as _hii
+        for fpos, fsize in ffs_files:
+            if fsize < 24:
+                continue
+            fv_of = next((fv for fv in dump_fvs
+                          if fv.offset <= fpos < fv.end), None)
+            if fv_of is None:
+                continue
+            warn: list[str] = []
+            ffs = _hii.parse_ffs(dump, fv_of, fpos, fsize, warn)
+            if ffs is None:
+                continue
+            blobs: list[bytes] = []
+            stack = list(ffs.sections)
+            while stack:
+                node = stack.pop()
+                stack.extend(node.children)
+                if node.inner:
+                    blobs.append(node.inner)
+                payload = node.payload()
+                if payload:
+                    blobs.append(payload)
+            found: list[str] = []
+            for blob in blobs:
+                pos = 0
+                while True:
+                    pos = blob.find(b"MSDM", pos)
+                    if pos < 0:
+                        break
+                    if pos + 36 <= len(blob):
+                        length = struct.unpack_from("<I", blob, pos + 4)[0]
+                        if 36 <= length <= 4096 \
+                                and pos + length <= len(blob) \
+                                and sum(blob[pos:pos + length]) % 256 == 0:
+                            found.append("ACPI MSDM (Windowsキー)")
+                    pos += 4
+                if KEY_RE.search(blob) or KEY16_RE.search(blob):
+                    found.append("Windowsキー候補")
+                if re.search(rb"(?<![A-Z0-9])[BCDFGHJKMPQRTVWXY2-9]{25}"
+                             rb"(?![A-Z0-9])", blob):
+                    found.append("Windowsキー候補（ハイフンなし）")
+            for kind in dict.fromkeys(found):
+                add(kind + "（圧縮内）", fpos, fsize, "高", "****",
+                    "圧縮セクション展開後に検出。FFSファイル単位で保持",
+                    file_level=True)
+    except Exception:  # noqa: BLE001 - identity scan must not break analysis
+        pass
+
+    # Empty LENV placeholders: report explicitly that no key is stored
+    # there instead of silently finding nothing.
+    if not _lenv_ranges(dump):
+        pos = dump.find(b"LENV")
+        if pos >= 0 and dump[pos + 4:pos + 0x100].strip(b"\x00\xff") == b"":
+            add("Lenovo LENV（空）", pos, 0x1000, "中", "LENV (空)",
+                "LENVブロックはあるが中身が空。OA3キーはここに無い")
+
     # Placeholders in official where dump has real data at mapped position:
     # that range is exactly where the vendor expects board data to be kept.
     placeholder_hits: list[tuple[bytes, int]] = []
