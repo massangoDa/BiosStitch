@@ -276,7 +276,8 @@ class HiiBuilder:
         ui_sec = make_section(0x15, "Setup\x00".encode("utf-16-le"))
         inner = ui_sec + raw_sec
         if compression == "none":
-            body = inner
+            # FF slack so visibility patches that grow the IFR fit.
+            body = inner + b"\xff" * 64
         elif compression == "guid":
             comp = __import__("lzma").compress(inner,
                                                format=__import__("lzma").FORMAT_ALONE)
@@ -843,3 +844,47 @@ def test_boot_guard_marker_without_ibb_is_unknown():
     check = hs.inspect_modification(bytes(data), 0x1000, 0x100, MODULE_GUID)
     assert check.verdict == "不明"
     assert check.unknown_integrity
+
+
+def test_hide_visible_item_and_revert(tmp_path):
+    data = standard_builder().build()
+    _res, items = items_by_prompt(data)
+    item = items["USB Legacy Support"]
+    assert item.display_state == hs.DISPLAY_VISIBLE
+    prep = hs.prepare_show(data, item, hide=True)
+    assert prep.allowed, prep.refusal_reasons
+    assert prep.mode == hs.MODE_HIDE
+    _res2, items2 = items_by_prompt(prep.new_bytes)
+    assert items2["USB Legacy Support"].display_state == \
+        hs.DISPLAY_ALWAYS_HIDDEN
+    # Value bytes are untouched by a visibility patch.
+    assert items2["USB Legacy Support"].current_value == item.current_value
+    base = tmp_path / "base.bin"; base.write_bytes(data)
+    b1 = tmp_path / "b1.bin"; b1.write_bytes(data)
+    b2 = tmp_path / "b2.bin"; b2.write_bytes(data)
+    out = tmp_path / "out.bin"
+    rec = hs.apply_change(prep, base, out, backup_paths=[b1, b2],
+                          dump_from_working_state=True,
+                          spi_recovery_confirmed=True, diff_confirmed=True)
+    rev = hs.revert_change(rec.record_path, tmp_path / "rev.bin")
+    assert rev.matches_original
+    # Hiding an already-hidden item is refused.
+    prep2 = hs.prepare_show(data, items["Conditional USB Debug"], hide=True)
+    assert not prep2.allowed
+
+
+def test_risk_keyboard_backlight_and_info_text():
+    b = HiiBuilder()
+    b.start_formset()
+    b.start_form(1, "Advanced")
+    b.checkbox("Enable Sign of Life Keyboard Backlight Indication",
+               "Enable keyboard backlight indication", 1, 0)
+    b.text("Memory Speed", "")
+    b.text("Supervisor Password", "")
+    b.end_form()
+    b.end_formset()
+    _res, items = items_by_prompt(b.build())
+    assert items["Enable Sign of Life Keyboard Backlight Indication"].risk \
+        != hs.RISK_HIGH
+    assert items["Memory Speed"].risk == hs.RISK_LOW
+    assert items["Supervisor Password"].risk == hs.RISK_PROHIBITED

@@ -240,7 +240,7 @@ class MainWindow(QMainWindow):
 
         # ---- left: file tree ----
         left = QWidget()
-        left.setMinimumWidth(260)
+        left.setMinimumWidth(220)
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(6)
@@ -295,7 +295,7 @@ class MainWindow(QMainWindow):
 
         # ---- center: as before ----
         center = QWidget()
-        center.setMinimumWidth(520)
+        center.setMinimumWidth(460)
         center_layout = QVBoxLayout(center)
         center_layout.setContentsMargins(0, 0, 0, 0)
         center_layout.setSpacing(8)
@@ -497,13 +497,12 @@ class MainWindow(QMainWindow):
         hidden_layout = QVBoxLayout(hidden_tab)
         hidden_layout.setContentsMargins(6, 6, 6, 6)
         hidden_layout.addWidget(self._hint_label(
-            "HII/IFRから隠し設定を検出し、表示状態（表示中／常に非表示／"
-            "条件つき非表示／表示中（操作不可）／到達不能／不明）と根拠つきの危険度を判定します。"
-            "「表示する」（IFR条件のパッチ）と「値を変える」（NVRAMだけを"
-            "書き換え）は別操作で、同時には行いません。危険度が「禁止」「不明」"
-            "の項目は適用できません。1回の適用は1項目で、一致する2回分の"
-            "バックアップ（同じファイルの2回指定や元ファイル自身は不可）・正常起動時のダンプ・SPI復旧確認・差分確認が"
-            "すべて必須です。"))
+            "表示状態と「変更時の危険度」は別物です。表示中でも、値を変えると"
+            "危ない項目は危険度が高くなります。「禁止」は一覧に出ること自体が"
+            "異常なのではなく、その項目を表示／変更する操作をこのツールでは"
+            "行わないという意味です（パスワード・TPM・ME・Boot Guard・"
+            "Flash書き込み保護など）。「表示する／非表示にする／値を変える」は"
+            "別操作で同時には行わず、1回の適用は1項目です。"))
         hidden_btn_row = QHBoxLayout()
         self.hidden_detect_btn = QPushButton("ダンプから隠し設定を検出")
         self.hidden_detect_btn.setToolTip(
@@ -515,27 +514,55 @@ class MainWindow(QMainWindow):
         self.hidden_status.setWordWrap(True)
         hidden_btn_row.addWidget(self.hidden_status, stretch=1)
         hidden_layout.addLayout(hidden_btn_row)
+        filter_row = QHBoxLayout()
+        self.hidden_search = QLineEdit()
+        self.hidden_search.setPlaceholderText("項目名・フォームで検索")
+        self.hidden_search.textChanged.connect(self._filter_hidden)
+        filter_row.addWidget(self.hidden_search, stretch=1)
+        self.hidden_state_filter = QComboBox()
+        self.hidden_state_filter.addItems(
+            ["状態:すべて", "非表示", "表示中",
+             "操作不可", "到達不能", "不明"])
+        self.hidden_state_filter.currentIndexChanged.connect(
+            self._filter_hidden)
+        filter_row.addWidget(self.hidden_state_filter)
+        self.hidden_risk_filter = QComboBox()
+        self.hidden_risk_filter.addItems(
+            ["危険度:すべて", "変更可",
+             "禁止", "高", "中", "低", "不明"])
+        self.hidden_risk_filter.currentIndexChanged.connect(
+            self._filter_hidden)
+        filter_row.addWidget(self.hidden_risk_filter)
+        self.hidden_count = QLabel("")
+        filter_row.addWidget(self.hidden_count)
+        hidden_layout.addLayout(filter_row)
         self.hidden_table = self._table(
-            ["表示状態", "危険度", "項目名", "フォーム", "変数",
-             "オフセット", "理由/根拠"])
+            ["表示状態", "変更時の危険度", "項目名"])
         self._set_header_tooltips(self.hidden_table, {
             "表示状態": "表示中／常に非表示／条件つき非表示／表示中（操作不可）／到達不能／不明",
-            "危険度": "禁止／高／中／低／不明（根拠は「理由/根拠」列）",
-            "項目名": "HIIのPrompt文字列（優先言語）",
-            "フォーム": "FormSetのフォーム名",
-            "変数": "VarStoreの変数名",
-            "オフセット": "変数内オフセット",
-            "理由/根拠": "非表示の理由・危険度の根拠",
+            "変更時の危険度": "その項目を表示／非表示／値変更したときの危険度。"
+                              "表示中かどうかとは別。禁止＝このツールでは変更しない",
+            "項目名": "HIIのPrompt文字列（優先言語）。理由・根拠・変数は右の詳細に出る",
         })
+        header = self.hidden_table.horizontalHeader()
+        for col in (0, 1):
+            header.setSectionResizeMode(
+                col, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setStretchLastSection(False)
+        self.hidden_table.setWordWrap(True)
         self.hidden_table.itemSelectionChanged.connect(
             self.on_hidden_selected)
         hidden_layout.addWidget(self.hidden_table, stretch=1)
         prep_row = QHBoxLayout()
         prep_row.addWidget(QLabel("操作:"))
         self.hidden_mode = QComboBox()
-        self.hidden_mode.addItem("表示する（IFRの条件をパッチ）", hset.MODE_SHOW)
-        self.hidden_mode.addItem("値を変える（NVRAMだけを書き換え）",
-                                 hset.MODE_VALUE)
+        self.hidden_mode.addItem("表示する", hset.MODE_SHOW)
+        self.hidden_mode.addItem("非表示にする", hset.MODE_HIDE)
+        self.hidden_mode.addItem("値を変える", hset.MODE_VALUE)
+        self.hidden_mode.setToolTip(
+            "表示する=IFR条件をパッチ / 非表示にする=SuppressIf追加 / "
+            "値を変える=NVRAMだけを書き換え。同時には行わない")
         prep_row.addWidget(self.hidden_mode)
         prep_row.addWidget(QLabel("変更後の値:"))
         self.hidden_value_edit = QLineEdit()
@@ -573,9 +600,11 @@ class MainWindow(QMainWindow):
         confirm_row.addStretch(1)
         hidden_layout.addLayout(confirm_row)
         hidden_layout.addWidget(self._hint_label(
-            "一覧の行を選ぶと右に全項目（項目名／現在値／変更後／非表示の理由／"
-            "危険度／根拠／戻し方）を表示します。適用時は変更前後の差分を"
-            "確認画面で確認し、別ファイルとして保存します。"))
+            "一覧の行を選ぶと右に全項目（現在値／変更後／非表示の理由／"
+            "変更時の危険度と根拠／変数・オフセット／戻し方）を表示します。"
+            "適用には一致する2回分のバックアップ（同じファイルの2回指定や"
+            "元ファイル自身は不可）・正常起動時のダンプ・SPI復旧確認・"
+            "差分確認がすべて必須で、別ファイルとして保存します。"))
         self.center_tabs.addTab(hidden_tab, "隠し設定")
 
         self.center_tabs.setTabEnabled(1, False)
@@ -603,7 +632,7 @@ class MainWindow(QMainWindow):
 
         # ---- right: before/after + evidence ----
         right = QWidget()
-        right.setMinimumWidth(280)
+        right.setMinimumWidth(240)
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(6)
@@ -625,7 +654,7 @@ class MainWindow(QMainWindow):
 
         # ---- far right: address inspector (content + hex diff) ----
         inspector = QWidget()
-        inspector.setMinimumWidth(340)
+        inspector.setMinimumWidth(300)
         inspector_layout = QVBoxLayout(inspector)
         inspector_layout.setContentsMargins(0, 0, 0, 0)
         inspector_layout.setSpacing(6)
@@ -681,7 +710,7 @@ class MainWindow(QMainWindow):
         inspector_layout.addWidget(self.inspector_hex, stretch=3)
         main_splitter.addWidget(inspector)
 
-        main_splitter.setSizes([280, 700, 320, 420])
+        main_splitter.setSizes([240, 700, 300, 400])
         main_splitter.setStretchFactor(0, 0)
         main_splitter.setStretchFactor(1, 1)
         main_splitter.setStretchFactor(2, 0)
@@ -2365,12 +2394,7 @@ class MainWindow(QMainWindow):
         table.setSortingEnabled(False)
         table.setRowCount(len(result.items))
         for row, item in enumerate(result.items):
-            vals = [
-                item.display_state, item.risk, item.prompt,
-                item.form_title, item.var_name or "-",
-                "-" if item.offset is None else f"0x{item.offset:x}",
-                item.hidden_reason or item.risk_reason,
-            ]
+            vals = [item.display_state, item.risk, item.prompt]
             for col, val in enumerate(vals):
                 cell = QTableWidgetItem(str(val))
                 cell.setData(Qt.ItemDataRole.UserRole, item)
@@ -2383,10 +2407,14 @@ class MainWindow(QMainWindow):
                           "ok" if item.display_state == hset.DISPLAY_VISIBLE
                           else "unknown")
                     cell.setForeground(QColor(color[st]))
-                if col == 5:
-                    cell.setFont(QFont("monospace"))
+                if col == 2:
+                    cell.setToolTip(
+                        f"{item.form_title} / 現在値 {item.current_value}\n"
+                        + (item.hidden_reason or "表示中")
+                        + "\n" + item.risk_reason)
                 table.setItem(row, col, cell)
         table.setSortingEnabled(True)
+        self._filter_hidden()
         self.hidden_status.setText(
             f"検出 {len(result.items)}件 / モジュール {len(result.modules)}件"
             + (f" / 警告 {len(result.warnings)}件" if result.warnings else ""))
@@ -2408,6 +2436,45 @@ class MainWindow(QMainWindow):
                 + ("\n".join(result.warnings) if result.warnings else
                    "Tiano圧縮やベンダ独自形式の可能性がある"))
         self.hidden_prepare_btn.setEnabled(bool(result.items))
+
+    def _filter_hidden(self, *_args) -> None:
+        if not hasattr(self, "hidden_table"):
+            return
+        query = self.hidden_search.text().strip().casefold()
+        state_sel = self.hidden_state_filter.currentText()
+        risk_sel = self.hidden_risk_filter.currentText()
+        shown = 0
+        for row in range(self.hidden_table.rowCount()):
+            cell = self.hidden_table.item(row, 0)
+            item = cell.data(Qt.ItemDataRole.UserRole) if cell else None
+            if item is None:
+                self.hidden_table.setRowHidden(row, True)
+                continue
+            ok = True
+            if query and query not in (
+                    item.prompt + " " + item.form_title).casefold():
+                ok = False
+            if ok and state_sel != "状態:すべて":
+                states = {
+                    "非表示": (hset.DISPLAY_ALWAYS_HIDDEN,
+                               hset.DISPLAY_CONDITIONAL_HIDDEN),
+                    "表示中": (hset.DISPLAY_VISIBLE,),
+                    "操作不可": (hset.DISPLAY_DISABLED,
+                                 hset.DISPLAY_CONDITIONAL_DISABLED),
+                    "到達不能": (hset.DISPLAY_UNREACHABLE,),
+                    "不明": (hset.DISPLAY_UNKNOWN,),
+                }[state_sel]
+                ok = item.display_state in states
+            if ok and risk_sel != "危険度:すべて":
+                if risk_sel == "変更可":
+                    ok = item.risk not in (hset.RISK_PROHIBITED,
+                                           hset.RISK_UNKNOWN)
+                else:
+                    ok = item.risk == risk_sel
+            self.hidden_table.setRowHidden(row, not ok)
+            shown += ok
+        self.hidden_count.setText(
+            f"{shown} / {self.hidden_table.rowCount()}件")
 
     def _selected_hidden_item(self) -> hset.SettingItem | None:
         rows = self.hidden_table.selectionModel().selectedRows() \
@@ -2431,6 +2498,14 @@ class MainWindow(QMainWindow):
                            f"隠し設定: {item.prompt or item.module_name}")
         self.detail.setPlainText(hset.format_item_report(item))
         self.hidden_prepare_btn.setEnabled(True)
+        want = (hset.MODE_HIDE if item.display_state in (
+                    hset.DISPLAY_VISIBLE, hset.DISPLAY_DISABLED,
+                    hset.DISPLAY_CONDITIONAL_DISABLED)
+                else hset.MODE_SHOW)
+        idx = self.hidden_mode.findData(want)
+        if idx >= 0 and self.hidden_mode.currentData() in (
+                hset.MODE_SHOW, hset.MODE_HIDE):
+            self.hidden_mode.setCurrentIndex(idx)
 
     def on_prepare_hidden(self) -> None:
         item = self._selected_hidden_item()
@@ -2448,6 +2523,8 @@ class MainWindow(QMainWindow):
             data = Path(dump).read_bytes()
             if mode == hset.MODE_SHOW:
                 return hset.prepare_show(data, item)
+            if mode == hset.MODE_HIDE:
+                return hset.prepare_show(data, item, hide=True)
             progress(f"新しい値: {value!r}（数値・選択肢名・有効/無効）")
             return hset.prepare_value(data, item, value)
 

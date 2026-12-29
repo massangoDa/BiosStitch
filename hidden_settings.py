@@ -61,8 +61,10 @@ RISK_UNKNOWN = "不明"
 
 MODE_SHOW = "show"
 MODE_VALUE = "value"
+MODE_HIDE = "hide"
 MODE_SHOW_LABEL = "表示する"
 MODE_VALUE_LABEL = "値を変える"
+MODE_HIDE_LABEL = "非表示にする"
 
 BOOT_UNKNOWN = "未確認"
 BOOT_OK = "起動成功"
@@ -558,7 +560,8 @@ _RISK_RULES: tuple[_RiskRule, ...] = (
         r"メモリ(?:タイミング|周波数)", r"\btiming\s+control\b")),
     _RiskRule(RISK_HIGH, "内蔵画面出力", _rx(
         r"internal\s+(?:display|panel|lcd|screen)",
-        r"\binternal\s+graphics\b", r"\blvds\b", r"\bedp\b", r"backlight",
+        r"\binternal\s+graphics\b", r"\blvds\b", r"\bedp\b",
+        r"(?:lcd|panel|display|screen)\s+backlight", r"backlight\s+(?:control|level|brightness)",
         r"display\s+output", r"内蔵(?:画面|ディスプレイ|パネル|液晶)",
         r"パネル出力")),
     _RiskRule(RISK_HIGH, "SPI", _rx(
@@ -587,6 +590,17 @@ def classify_risk(item: "SettingItem") -> tuple[str, str, str]:
     """Return (risk, category, reason) with evidence, never a bare label."""
     prompt_text = " ".join(v for v in item.prompt_by_lang.values() if v)
     desc_text = " ".join(v for v in item.description_by_lang.values() if v)
+    if item.type == "text" and prompt_text.strip():
+        # Display/information-only: there is no value to change.
+        # Prohibited keywords in the prompt still take precedence.
+        for rule in _RISK_RULES:
+            if rule.risk != RISK_PROHIBITED:
+                continue
+            if any(pat.search(prompt_text) for pat in rule.patterns):
+                return (rule.risk, rule.category,
+                        f"{rule.risk}（{rule.category}）: 項目名に一致")
+        return (RISK_LOW, "表示・情報のみ",
+                "低（表示・情報のみ）: 値を持たないText項目")
     # "説明のない項目" is explicitly unknown in the specification.
     if not desc_text.strip():
         if item.type == "password":
@@ -1099,7 +1113,7 @@ def format_item_report(item: SettingItem, prepared: "PreparedChange | None" = No
         f"変更後: {prepared.after_value if prepared else '（未適用）'}",
         f"表示状態: {item.display_state}",
         f"非表示の理由: {item.hidden_reason or '（非表示ではない）'}",
-        f"危険度: {item.risk}（{item.risk_category}）",
+        f"変更時の危険度: {item.risk}（{item.risk_category}）",
         f"根拠: {item.risk_reason}",
         f"戻し方: {prepared.revert_instruction if prepared else '（適用時にバックアップと出力先を指定して記録する）'}",
     ]
@@ -1319,7 +1333,8 @@ class PreparedChange:
 
     @property
     def mode_label(self) -> str:
-        return MODE_SHOW_LABEL if self.mode == MODE_SHOW else MODE_VALUE_LABEL
+        return {MODE_SHOW: MODE_SHOW_LABEL, MODE_HIDE: MODE_HIDE_LABEL}.get(
+            self.mode, MODE_VALUE_LABEL)
 
     def report(self) -> str:
         lines = [
@@ -1376,7 +1391,8 @@ def _check_item_risk(item: SettingItem, reasons: list[str]) -> None:
         reasons.append(f"危険度が「{item.risk}」のため有効化の対象にしない")
 
 
-def prepare_show(data: bytes, item: SettingItem) -> PreparedChange:
+def prepare_show(data: bytes, item: SettingItem,
+                 hide: bool = False) -> PreparedChange:
     """Prepare an IFR visibility patch for exactly one hidden item.
 
     The patch replaces only the condition expression(s) that hide this
@@ -1385,7 +1401,7 @@ def prepare_show(data: bytes, item: SettingItem) -> PreparedChange:
     """
     result, contexts = _analyze(data)
     cur = result.find(item)
-    prepared = _base_prepared(data, item, MODE_SHOW)
+    prepared = _base_prepared(data, item, MODE_HIDE if hide else MODE_SHOW)
     if cur is None:
         prepared.refusal_reasons.append("対象項目が現在のイメージに見つからない")
         prepared.summary = "IFR条件のパッチ"
@@ -1397,14 +1413,22 @@ def prepare_show(data: bytes, item: SettingItem) -> PreparedChange:
     prepared.hidden_reason = item.hidden_reason
     prepared.risk = item.risk
     prepared.risk_reason = item.risk_reason
-    prepared.after_value = "表示される（IFRの非表示条件を False に変更）"
-    prepared.summary = "IFR条件式のパッチ（表示する操作のみ。値は変更しない）"
+    if hide:
+        prepared.after_value = "非表示になる（SuppressIf True で包む）"
+        prepared.summary = "IFRへ非表示条件を追加（値は変更しない）"
+    else:
+        prepared.after_value = "表示される（IFRの非表示条件を False に変更）"
+        prepared.summary = "IFR条件式のパッチ（表示する操作のみ。値は変更しない）"
     reasons: list[str] = []
     _check_item_risk(item, reasons)
     if item.display_state == DISPLAY_UNKNOWN:
         reasons.append("表示状態が「不明」の項目は有効化しない")
-    if item.display_state == DISPLAY_VISIBLE:
+    if not hide and item.display_state == DISPLAY_VISIBLE:
         reasons.append("すでに表示中（表示する操作は不要）")
+    if hide and item.display_state in (
+            DISPLAY_ALWAYS_HIDDEN, DISPLAY_CONDITIONAL_HIDDEN,
+            DISPLAY_UNREACHABLE):
+        reasons.append(f"すでに{item.display_state}（非表示にする操作は不要）")
     if ctx is None:
         reasons.append("内部解析コンテキストが見つからない")
         prepared.refusal_reasons.extend(reasons)
@@ -1458,14 +1482,26 @@ def prepare_show(data: bytes, item: SettingItem) -> PreparedChange:
     # Edits are (start, end, replacement_bytes).
     edits: list[tuple[int, int, bytes]] = []
     patched_kinds: list[str] = []
-    for cond, ev in zip(hiding, evals):
-        if ev.truth in ("true", "runtime"):
-            edits.append((cond.expr_start, cond.expr_end,
-                          bytes([hii_ifr.OP_FALSE, 0x02])))
-            patched_kinds.append(f"{cond.kind}({ev.text})")
+    if hide:
+        node = ctx.raw.node
+        node_end = node.scope_end or node.end
+        if not (0 <= node.offset < node_end <= len(forms)):
+            prepared.refusal_reasons.append("対象項目のIFR範囲を特定できない")
+            return prepared
+        edits.append((node.offset, node.offset,
+                      bytes([hii_ifr.OP_SUPPRESS_IF, 0x82,
+                             hii_ifr.OP_TRUE, 0x02])))
+        edits.append((node_end, node_end, bytes([hii_ifr.OP_END, 0x02])))
+        patched_kinds.append("SuppressIf(True) で項目を包む")
+    else:
+        for cond, ev in zip(hiding, evals):
+            if ev.truth in ("true", "runtime"):
+                edits.append((cond.expr_start, cond.expr_end,
+                              bytes([hii_ifr.OP_FALSE, 0x02])))
+                patched_kinds.append(f"{cond.kind}({ev.text})")
     # Unreachable form: add a Ref entry to a reachable root form in the
     # same FormSet (menu reference patch), keeping the change one item.
-    if item.display_state == DISPLAY_UNREACHABLE:
+    if not hide and item.display_state == DISPLAY_UNREACHABLE:
         target_form = next((f for f in ctx.formset.forms
                             if f.form_id == ctx.raw.form_id), None)
         root_form = next((f for f in ctx.formset.forms if f.reachable),
@@ -1496,7 +1532,9 @@ def prepare_show(data: bytes, item: SettingItem) -> PreparedChange:
         patched_kinds.append(
             f"Ref(FormId=0x{target_form.form_id:x} をルートフォームへ追加)")
     if not edits:
-        prepared.refusal_reasons.append("置き換える非表示条件が見つからない")
+        prepared.refusal_reasons.append(
+            "非表示条件を追加できない" if hide else
+            "置き換える非表示条件が見つからない")
         return prepared
     for start, end, _rep in edits:
         if start < 0 or end < start or end > len(forms):
@@ -1543,8 +1581,9 @@ def prepare_show(data: bytes, item: SettingItem) -> PreparedChange:
         prepared.refusal_reasons.append(str(e))
         return prepared
     prepared.summary = (
-        "IFRの可視条件/メニュー参照をパッチして表示する"
-        "（値の変更は含まない）: "
+        ("IFRへ非表示条件を追加して非表示にする" if hide else
+         "IFRの可視条件/メニュー参照をパッチして表示する")
+        + "（値の変更は含まない）: "
         + " / ".join(patched_kinds))
     # Validate diff confinement / checksum / re-extraction.
     chunks, changed = diff_bytes(data, new_image)
@@ -1565,10 +1604,11 @@ def prepare_show(data: bytes, item: SettingItem) -> PreparedChange:
     if cur2 is None:
         prepared.refusal_reasons.append("変更後に再展開・再解析できない")
         return prepared
+    want_state = DISPLAY_ALWAYS_HIDDEN if hide else DISPLAY_VISIBLE
     if not any(cur2.key == c.item.key
-               for c in contexts2 if c.item.display_state == DISPLAY_VISIBLE):
+               for c in contexts2 if c.item.display_state == want_state):
         prepared.refusal_reasons.append(
-            f"表示パッチ後も表示中にならない（{cur2.display_state}）")
+            f"パッチ後も{want_state}にならない（{cur2.display_state}）")
         return prepared
     prepared.modification = check
     prepared.diff_chunks = chunks
