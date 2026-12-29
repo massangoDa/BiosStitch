@@ -242,8 +242,9 @@ def verify_bootability(data: bytes) -> list[BootCheck]:
             f"ファイル{stats['files']}件 セクション{stats['sections']}件 "
             f"LZMA展開成功{stats['lzma_ok']}件 破損0件")
     if stats["tiano"]:
-        add("info", "Tiano圧縮セクション",
-            f"{stats['tiano']}件は未展開（UEFIExtractで確認）")
+        add("ok" if stats.get("tiano_ok", 0) == stats["tiano"] else "bad",
+            "Tiano圧縮セクション",
+            f"{stats['tiano']}件中{stats.get('tiano_ok', 0)}件展開成功")
 
     # ---- Boot Guard / FIT
     bg_findings: list[dc.DeepFinding] = []

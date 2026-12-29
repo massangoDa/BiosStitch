@@ -529,6 +529,19 @@ def _walk_sections(data: bytes, start: int, end: int, depth: int,
                                stats, findings, area)
             elif ctype == 1:
                 stats["tiano"] += 1
+                import hii_ifr
+                out = hii_ifr.efi_decompress(payload, version=1,
+                                             expected=unc_len)
+                if out is None:
+                    stats["decompress_failed"] += 1
+                    _f(findings, "重大", area, pos,
+                       "EFI標準圧縮セクションを展開できない",
+                       f"展開後サイズ宣言={unc_len}",
+                       "圧縮データ破損。公式側の同ファイルと比較する")
+                else:
+                    stats["tiano_ok"] = stats.get("tiano_ok", 0) + 1
+                    _walk_sections(out, 0, len(out), depth + 1,
+                                   stats, findings, area)
             elif ctype == 2:
                 out = _try_lzma(payload, unc_len)
                 if out is None:
@@ -574,6 +587,18 @@ def _walk_sections(data: bytes, start: int, end: int, depth: int,
                                    stats, findings, area)
             elif guid == TIANO_GUID:
                 stats["tiano"] += 1
+                import hii_ifr
+                out = hii_ifr.efi_decompress(
+                    data[payload_start:pos + size], version=2)
+                if out is None:
+                    stats["decompress_failed"] += 1
+                    _f(findings, "重大", area, pos,
+                       "Tiano圧縮セクションを展開できない",
+                       "", "圧縮データ破損。公式側の同ファイルと比較する")
+                else:
+                    stats["tiano_ok"] = stats.get("tiano_ok", 0) + 1
+                    _walk_sections(out, 0, len(out), depth + 1,
+                                   stats, findings, area)
             elif guid == CRC32_GUID:
                 crc_stored = struct.unpack_from(
                     "<I", data, payload_start - 4)[0]
@@ -609,7 +634,7 @@ def _walk_sections(data: bytes, start: int, end: int, depth: int,
 def check_ffs(data: bytes, fvs: list[bb.Fv],
               findings: list[DeepFinding]) -> dict:
     """FFS header/file checksums, state lifecycle, section decompression."""
-    stats = {"sections": 0, "lzma_ok": 0, "tiano": 0,
+    stats = {"sections": 0, "lzma_ok": 0, "tiano": 0, "tiano_ok": 0,
              "decompress_failed": 0, "bad_sections": 0, "crc_ok": 0,
              "crc_bad": 0, "fv_images": 0, "unknown_compression": 0,
              "other_compression": 0, "unknown_guided": 0, "too_deep": 0,
@@ -694,14 +719,16 @@ def check_ffs(data: bytes, fvs: list[bb.Fv],
         _f(findings, "情報", "BIOS/セクション", None,
            "圧縮セクション展開検査",
            f"ファイル{stats['files']}件 セクション{stats['sections']}件 "
-           f"LZMA展開成功{stats['lzma_ok']}件 CRC32正常{stats['crc_ok']}件 "
+           f"LZMA展開成功{stats['lzma_ok']}件 "
+           f"Tiano/EFI展開成功{stats.get('tiano_ok', 0)}件 "
+           f"CRC32正常{stats['crc_ok']}件 "
            f"FVイメージ{stats['fv_images']}件",
            "")
-    if stats["tiano"]:
+    if stats["tiano"] and stats.get("tiano_ok", 0) < stats["tiano"]:
         _f(findings, "注意", "BIOS/セクション", None,
-           "Tiano圧縮セクションは内部未検査",
-           f"{stats['tiano']}件。Tiano圧縮の中身は未検査",
-           "合成後のUEFIExtract検査か、公式側との比較で確認する")
+           "Tiano圧縮セクションの一部を展開できない",
+           f"{stats['tiano']}件中{stats.get('tiano_ok', 0)}件展開成功",
+           "公式側との比較で確認する")
     if stats["other_compression"] or stats["unknown_guided"]:
         _f(findings, "注意", "BIOS/セクション", None,
            "未対応形式のセクション",
