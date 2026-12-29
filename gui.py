@@ -533,6 +533,11 @@ class MainWindow(QMainWindow):
         self.hidden_risk_filter.currentIndexChanged.connect(
             self._filter_hidden)
         filter_row.addWidget(self.hidden_risk_filter)
+        self.hidden_unnamed_chk = QCheckBox("名前なしも表示")
+        self.hidden_unnamed_chk.setToolTip(
+            "項目名が空の項目（区切り・空のTextなど）も表示する")
+        self.hidden_unnamed_chk.stateChanged.connect(self._filter_hidden)
+        filter_row.addWidget(self.hidden_unnamed_chk)
         self.hidden_count = QLabel("")
         filter_row.addWidget(self.hidden_count)
         hidden_layout.addLayout(filter_row)
@@ -553,6 +558,8 @@ class MainWindow(QMainWindow):
         self.hidden_table.setWordWrap(True)
         self.hidden_table.itemSelectionChanged.connect(
             self.on_hidden_selected)
+        self.hidden_table.horizontalHeader().sectionClicked.connect(
+            self._hidden_header_clicked)
         hidden_layout.addWidget(self.hidden_table, stretch=1)
         prep_row = QHBoxLayout()
         prep_row.addWidget(QLabel("操作:"))
@@ -577,6 +584,12 @@ class MainWindow(QMainWindow):
         backup_row = QHBoxLayout()
         backup_row.addWidget(QLabel("バックアップ1:"))
         self.hidden_backup1_edit = QLineEdit()
+        self.hidden_backup1_edit.setPlaceholderText(
+            "1回目に読んだダンプ（元ファイルとは別に保存したもの）")
+        self.hidden_backup1_edit.setToolTip(
+            "適用条件: 同じチップを2回読んで一致したダンプが2ファイル必要。"
+            "読み取りミスで壊れたダンプを元にしないため。"
+            "元ファイル自身や同じファイルの2回指定は不可")
         backup_row.addWidget(self.hidden_backup1_edit, stretch=1)
         b1_btn = QPushButton("…")
         b1_btn.clicked.connect(lambda: self._pick(
@@ -584,6 +597,12 @@ class MainWindow(QMainWindow):
         backup_row.addWidget(b1_btn)
         backup_row.addWidget(QLabel("バックアップ2:"))
         self.hidden_backup2_edit = QLineEdit()
+        self.hidden_backup2_edit.setPlaceholderText(
+            "2回目に読んだダンプ（1と内容が一致するもの）")
+        self.hidden_backup2_edit.setToolTip(
+            "適用条件: 同じチップを2回読んで一致したダンプが2ファイル必要。"
+            "読み取りミスで壊れたダンプを元にしないため。"
+            "元ファイル自身や同じファイルの2回指定は不可")
         backup_row.addWidget(self.hidden_backup2_edit, stretch=1)
         b2_btn = QPushButton("…")
         b2_btn.clicked.connect(lambda: self._pick(
@@ -2392,9 +2411,27 @@ class MainWindow(QMainWindow):
         self.hidden_prepared = None
         table = self.hidden_table
         table.setSortingEnabled(False)
-        table.setRowCount(len(result.items))
-        for row, item in enumerate(result.items):
-            vals = [item.display_state, item.risk, item.prompt]
+        state_order = {
+            hset.DISPLAY_ALWAYS_HIDDEN: 0,
+            hset.DISPLAY_CONDITIONAL_HIDDEN: 1,
+            hset.DISPLAY_UNREACHABLE: 2,
+            hset.DISPLAY_VISIBLE: 3,
+            hset.DISPLAY_DISABLED: 4,
+            hset.DISPLAY_CONDITIONAL_DISABLED: 5,
+            hset.DISPLAY_UNKNOWN: 6,
+        }
+        risk_order = {hset.RISK_LOW: 0, hset.RISK_MEDIUM: 1,
+                      hset.RISK_HIGH: 2, hset.RISK_UNKNOWN: 3,
+                      hset.RISK_PROHIBITED: 4}
+        items = sorted(result.items, key=lambda it: (
+            state_order.get(it.display_state, 9),
+            not it.prompt.strip(),
+            risk_order.get(it.risk, 9),
+            it.prompt.casefold()))
+        table.setRowCount(len(items))
+        for row, item in enumerate(items):
+            vals = [item.display_state, item.risk,
+                    item.prompt or "（項目名なし）"]
             for col, val in enumerate(vals):
                 cell = QTableWidgetItem(str(val))
                 cell.setData(Qt.ItemDataRole.UserRole, item)
@@ -2413,7 +2450,11 @@ class MainWindow(QMainWindow):
                         + (item.hidden_reason or "表示中")
                         + "\n" + item.risk_reason)
                 table.setItem(row, col, cell)
-        table.setSortingEnabled(True)
+        # Keep the priority order above until the user clicks a header
+        # (enabling sorting here would re-sort alphabetically by state).
+        table.setSortingEnabled(False)
+        table.horizontalHeader().setSortIndicator(
+            -1, Qt.SortOrder.AscendingOrder)
         self._filter_hidden()
         self.hidden_status.setText(
             f"検出 {len(result.items)}件 / モジュール {len(result.modules)}件"
@@ -2429,13 +2470,22 @@ class MainWindow(QMainWindow):
         self.center_tabs.setCurrentIndex(3)
         self._update_tab_titles()
         if result.items:
-            self.hidden_table.selectRow(0)
+            for row in range(self.hidden_table.rowCount()):
+                if not self.hidden_table.isRowHidden(row):
+                    self.hidden_table.selectRow(row)
+                    break
         else:
             self.detail.setPlainText(
                 "HII/IFRの設定項目を検出できなかった。\n"
                 + ("\n".join(result.warnings) if result.warnings else
                    "Tiano圧縮やベンダ独自形式の可能性がある"))
         self.hidden_prepare_btn.setEnabled(bool(result.items))
+
+    def _hidden_header_clicked(self, col: int) -> None:
+        if not self.hidden_table.isSortingEnabled():
+            self.hidden_table.setSortingEnabled(True)
+            self.hidden_table.sortByColumn(
+                col, Qt.SortOrder.AscendingOrder)
 
     def _filter_hidden(self, *_args) -> None:
         if not hasattr(self, "hidden_table"):
@@ -2451,7 +2501,10 @@ class MainWindow(QMainWindow):
                 self.hidden_table.setRowHidden(row, True)
                 continue
             ok = True
-            if query and query not in (
+            if not item.prompt.strip() and \
+                    not self.hidden_unnamed_chk.isChecked():
+                ok = False
+            if ok and query and query not in (
                     item.prompt + " " + item.form_title).casefold():
                 ok = False
             if ok and state_sel != "状態:すべて":
