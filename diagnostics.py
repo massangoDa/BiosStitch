@@ -24,7 +24,7 @@ from pathlib import Path
 import bios_builder as bb
 import deep_checks as dc
 
-SEVERITY_ORDER = {"致命": 0, "重大": 1, "注意": 2, "情報": 3}
+SEVERITY_ORDER = {"致命": 0, "重大": 1, "注意": 2, "未確認": 3, "情報": 4}
 COMMON_CHIP_SIZES = {1 << n for n in range(20, 27)}  # 1..64 MiB
 
 
@@ -56,6 +56,7 @@ class Diagnosis:
     sha256: str
     verdict: str
     score: int
+    classification: str = "チップダンプ"
     findings: list[Finding] = field(default_factory=list)
     regions: list[RegionHealth] = field(default_factory=list)
     recommendations: list[str] = field(default_factory=list)
@@ -142,19 +143,31 @@ def verify_bootability(data: bytes) -> list[BootCheck]:
         checks.append(BootCheck(level, title, detail))
 
     # ---- size / flash descriptor / regions
-    if len(data) in COMMON_CHIP_SIZES:
+    regions = bb.parse_ifd(data)
+    descriptor_ok = bool(regions)
+    recovered: list[bb.Region] = []
+    if not regions:
+        recovered, _ev = bb.descriptor_regions(data)
+    update_partial = (
+        bool(data) and not regions and not recovered
+        and len(data) not in COMMON_CHIP_SIZES)
+    if update_partial:
+        add("info", "入力分類",
+            f"更新用/部分ファイル（Descriptorなし・{len(data)} B は"
+            "チップ容量ではない）。容量・末尾位置を前提とする検査は行わない")
+    elif len(data) in COMMON_CHIP_SIZES:
         add("ok", "サイズ", f"{len(data)} B（{bb.fmt_size(len(data))}）")
     else:
         add("warn", "サイズ", f"{len(data)} B は一般的なチップ容量ではない")
 
-    regions = bb.parse_ifd(data)
-    descriptor_ok = bool(regions)
     if not regions:
-        recovered, _ev = bb.descriptor_regions(data)
         if recovered:
             regions = recovered
             add("bad", "Flash Descriptor",
                 "署名が壊れている（FLREG表から区画は読めるが起動しない）")
+        elif update_partial:
+            add("info", "Flash Descriptor",
+                "署名なし（更新用/部分ファイルのため検査対象外）")
         else:
             add("warn", "Flash Descriptor",
                 "署名なし（BIOS region単体/AMD構成なら正常）")
@@ -195,12 +208,15 @@ def verify_bootability(data: bytes) -> list[BootCheck]:
             f"{len(bad_hdr)}件不一致: " + ", ".join(bad_hdr[:4]))
     elif fvs:
         add("ok", "FVヘッダ", f"{len(fvs)}個すべて認識・チェックサム正常")
+    elif update_partial:
+        add("info", "FVヘッダ",
+            "FVが見つからない（更新用/部分ファイルのため正常扱い）")
     else:
         add("bad", "FVヘッダ", "BIOS region内にFVが見つからない")
 
     # ---- reset vector
     top = scope.end
-    if top >= 0x100:
+    if not update_partial and top >= 0x100:
         rv = data[top - 16:top]
         if rv == b"\xff" * 16 or rv == b"\x00" * 16:
             add("bad", "リセットベクタ",
@@ -231,10 +247,13 @@ def verify_bootability(data: bytes) -> list[BootCheck]:
 
     # ---- Boot Guard / FIT
     bg_findings: list[dc.DeepFinding] = []
-    bg_info = dc.check_boot_guard(data, bg_findings)
+    bg_info = dc.check_boot_guard(
+        data, bg_findings, trust_address_map=not update_partial)
     bg_bad = [f for f in bg_findings if f.severity == "重大"]
     bg_warn = [f for f in bg_findings if f.severity == "注意"]
-    if bg_bad:
+    if bg_info.get("fit_skipped"):
+        add("info", "Boot Guard", "FIT未検査（番地対応を確定できない）")
+    elif bg_bad:
         add("bad", "Boot Guard",
             "; ".join(f"{f.title}: {f.detail}" for f in bg_bad[:3]))
     elif bg_info:
@@ -276,15 +295,30 @@ def verify_bootability(data: bytes) -> list[BootCheck]:
         add("ok", "NVRAM/NVAR",
             f"エントリ{nvar['entries']}件（有効{nvar.get('valid', 0)}件）")
 
-    # ---- ME $FPT presence (only when the ME region is present/not erased)
+    # ---- ME $FPT presence / structural validation
     me = next((r for r in regions if r.name == "ME/CSME"), None)
-    if me and bb.ff_ratio(data[me.base:me.end]) < 1.0:
-        head = data[me.base:me.base + 0x1000]
-        bpdt = struct.unpack_from("<I", head, 0)[0] if len(head) >= 4 else 0
-        if b"$FPT" in head or bpdt in (0xAA550000, 0xAA55AA00):
-            add("ok", "ME/CSME", "$FPT（またはBPDT）を確認")
+    if me:
+        chunk = data[me.base:me.end]
+        near_empty = bool(chunk) and (
+            bb.ff_ratio(chunk) >= 0.99
+            or chunk.count(0) / len(chunk) >= 0.99)
+        bpdt = struct.unpack_from("<I", data, me.base)[0] \
+            if len(chunk) >= 4 else 0
+        loc = dc.find_fpt(data, me)
+        if bpdt in (0xAA550000, 0xAA55AA00):
+            add("ok", "ME/CSME", "CSME 12+形式（BPDT）を確認")
+        elif loc["valid"]:
+            c = loc["candidate"]
+            add("ok", "ME/CSME",
+                f"$FPT正常（ME+0x{c['rel']:x}, 形式: {c['format']}）")
+        elif near_empty:
+            add("bad", "ME/CSME",
+                "ME領域がほぼ全てFF/00（$FPTを確認できない）")
+        elif loc["found"]:
+            add("warn", "ME/CSME", "$FPTの署名はあるが検証に失敗（注意）")
         else:
-            add("warn", "ME/CSME", "$FPTが見つからない（ME破損の可能性）")
+            add("warn", "ME/CSME",
+                "$FPT未確認（署名なし。ME破損とは判定しない）")
 
     return checks
 
@@ -321,29 +355,7 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
     def add(sev, area, off, title, detail, rec):
         findings.append(Finding(sev, area, off, title, detail, rec))
 
-    # ---------------------------------------------------------- whole file
-    if len(data) == 0:
-        add("致命", "全体", None, "空ファイル", "0バイト", "読み直す")
-    elif len(data) not in COMMON_CHIP_SIZES:
-        add("重大", "全体", None, "チップ容量として不自然なサイズ",
-            f"{len(data)}バイト ({bb.fmt_size(len(data))})。通常は1/2/4/8/16/32/64MiB",
-            "途中で切れた読み取りか、2チップ結合・regionのみの可能性を確認")
-    ff_all = bb.ff_ratio(data)
-    zero_all = data.count(0) / len(data) if data else 0
-    if ff_all == 1.0:
-        add("致命", "全体", 0, "ほぼ全てFF（消去済み／読み取り失敗）",
-            f"FF率{ff_all:.2%}", "チップ接触・電圧・型番設定を確認して読み直す")
-    if zero_all == 1.0:
-        add("致命", "全体", 0, "ほぼ全て00（読み取り失敗の典型）",
-            f"00率{zero_all:.2%}", "プログラマの接続とチップ選択を確認して読み直す")
-    if len(data) >= 2 and len(data) % 2 == 0:
-        half = len(data) // 2
-        if data[:half] == data[half:] and bb.ff_ratio(data[:half]) < 1.0 \
-                and data[:half].count(0) / half < 1.0:
-            add("重大", "全体", half, "前半と後半が完全一致",
-                "アドレス線の接触不良で同じ範囲を2回読んだ疑い",
-                "クリップの接触を直して読み直し、2回読んで一致確認")
-
+    # ---------------------------------------------------------- input class
     regions = bb.parse_ifd(data)
     descriptor_broken = False
     if not regions and data[0x10:0x14] != bb.IFD_SIGNATURE:
@@ -351,6 +363,41 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
         if recovered:
             regions = recovered
             descriptor_broken = True
+    update_partial = (
+        bool(data) and not regions and not descriptor_broken
+        and len(data) not in COMMON_CHIP_SIZES)
+    classification = "更新用/部分ファイル" if update_partial else "チップダンプ"
+    if update_partial:
+        add("情報", "全体", None, "更新用/部分ファイルとして診断",
+            f"Descriptorなし・{len(data)} B はチップ容量ではない。"
+            "容量・末尾位置を前提とする検査（サイズ/リセットベクタ/"
+            "FIT番地対応）は行わない", "")
+
+    # ---------------------------------------------------------- whole file
+    if len(data) == 0:
+        add("致命", "全体", None, "空ファイル", "0バイト", "読み直す")
+    elif not update_partial:
+        if len(data) not in COMMON_CHIP_SIZES:
+            add("重大", "全体", None, "チップ容量として不自然なサイズ",
+                f"{len(data)}バイト ({bb.fmt_size(len(data))})。"
+                "通常は1/2/4/8/16/32/64MiB",
+                "途中で切れた読み取りか、2チップ結合・regionのみの可能性を確認")
+        ff_all = bb.ff_ratio(data)
+        zero_all = data.count(0) / len(data) if data else 0
+        if ff_all == 1.0:
+            add("致命", "全体", 0, "ほぼ全てFF（消去済み／読み取り失敗）",
+                f"FF率{ff_all:.2%}", "チップ接触・電圧・型番設定を確認して読み直す")
+        if zero_all == 1.0:
+            add("致命", "全体", 0, "ほぼ全て00（読み取り失敗の典型）",
+                f"00率{zero_all:.2%}", "プログラマの接続とチップ選択を確認して読み直す")
+        if len(data) >= 2 and len(data) % 2 == 0:
+            half = len(data) // 2
+            if data[:half] == data[half:] and bb.ff_ratio(data[:half]) < 1.0 \
+                    and data[:half].count(0) / half < 1.0:
+                add("重大", "全体", half, "前半と後半が完全一致",
+                    "アドレス線の接触不良で同じ範囲を2回読んだ疑い",
+                    "クリップの接触を直して読み直し、2回読んで一致確認")
+
     fvs = bb.scan_fvs(data)
     for off, guid, length, _hsum, why in _malformed_fv_headers(data, fvs):
         add("重大", "BIOS/FV", off, "FVヘッダが壊れている（FVとして認識できない）",
@@ -361,7 +408,9 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
     gbe_region = next((r for r in regions if r.name == "GbE"), None)
 
     # ---------------------------------------------------------- descriptor
-    if data[0x10:0x14] != bb.IFD_SIGNATURE:
+    if update_partial:
+        pass  # update/partial file legitimately has no Flash Descriptor
+    elif data[0x10:0x14] != bb.IFD_SIGNATURE:
         if descriptor_broken:
             add("重大", "Descriptor", 0x10, "Descriptor署名が壊れている",
                 f"0x10の署名が {data[0x10:0x14].hex()}（期待 5aa5f00f）。"
@@ -418,11 +467,14 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
     for r in regions:
         chunk = data[r.base:r.end]
         ff = bb.ff_ratio(chunk)
+        zero = chunk.count(0) / len(chunk) if chunk else 0
         status = "署名異常" if (descriptor_broken and r.name == "Descriptor") \
             else "正常に見える"
-        if ff == 1.0 and r.name != "Descriptor":
+        if r.name == "ME/CSME" and (ff >= 0.99 or zero >= 0.99):
+            status = "消去済み"  # check_me reports this as 重大
+        elif ff == 1.0 and r.name != "Descriptor":
             status = "消去済み"
-            add("致命" if r.name in ("BIOS", "ME/CSME") else "重大",
+            add("致命" if r.name == "BIOS" else "重大",
                 r.name, r.base, f"{r.name} regionが全てFF",
                 f"{r.base:#x}+{bb.fmt_size(r.size)} が消去状態",
                 "公式ファイルからこのregionを補う合成が必要（個体情報は保護）")
@@ -431,8 +483,7 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
             add("重大", r.name, r.base, "BIOS regionがほぼFF",
                 f"FF率{ff:.1%}", "BIOS本体が消えている可能性が高い")
         health.append(RegionHealth(
-            r.name, r.base, r.size, ff,
-            chunk.count(0) / len(chunk) if chunk else 0,
+            r.name, r.base, r.size, ff, zero,
             round(entropy(chunk[::max(1, len(chunk) // (1 << 18))]), 3), status))
 
     # ---------------------------------------------------------- ME (deep)
@@ -515,7 +566,7 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
 
     # ---------------------------------------------------------- reset vector / FIT
     top = bios_region.end if bios_region else len(data)
-    if top >= 0x100:
+    if not update_partial and top >= 0x100:
         rv = data[top - 16:top]
         if rv == b"\xff" * 16:
             add("致命", "ブートブロック", top - 16, "リセットベクタがFF",
@@ -534,7 +585,8 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
         data, deep_findings, nvar_present=details["nvar"]["entries"] > 0)
     details["ff_holes"] = dc.check_ff_holes(data, bios_region, fvs,
                                             deep_findings)
-    details["boot_guard"] = dc.check_boot_guard(data, deep_findings)
+    details["boot_guard"] = dc.check_boot_guard(
+        data, deep_findings, trust_address_map=not update_partial)
     for df in deep_findings:
         add(df.severity, df.area, df.offset, df.title, df.detail,
             df.recommendation)
@@ -590,24 +642,28 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
             for seg in analysis.segments:
                 if seg.official_offset is None or seg.diff_ratio is None:
                     continue
-                if seg.kind == "fv" and seg.protected:
+                n_diff = seg.diff_bytes
+                if n_diff is None:
+                    n_diff = 0 if seg.diff_ratio == 0 else 1
+                diff_text = bb.fmt_diff(seg.diff_ratio, seg.diff_bytes)
+                if n_diff == 0:
+                    add("情報", "公式比較", seg.dump_offset,
+                        f"{seg.name.strip()} は公式と一致",
+                        f"差分: {diff_text}", "")
+                elif seg.kind == "fv" and seg.protected:
                     add("情報", "公式比較", seg.dump_offset,
                         f"{seg.name.strip()} は公式と違う（想定内）",
-                        f"差分{seg.diff_ratio:.2%}",
+                        f"差分: {diff_text}",
                         "NVRAM/個体情報は違って当たり前")
-                elif seg.kind in ("region", "fv") and seg.diff_ratio > 0.001 \
+                elif seg.kind in ("region", "fv") \
                         and seg.name.strip() not in ("ME/CSME", "GbE",
                                                      "Descriptor"):
                     add("情報" if version_differs else "注意",
                         "公式比較", seg.dump_offset,
                         f"{seg.name.strip()} が公式と違う",
-                        f"差分{seg.diff_ratio:.2%}",
+                        f"差分: {diff_text}",
                         "版が違うので差分は想定内" if version_differs else
                         "同版の公式なら破損か改変")
-                elif seg.diff_ratio <= 0.001:
-                    add("情報", "公式比較", seg.dump_offset,
-                        f"{seg.name.strip()} は公式とほぼ一致",
-                        f"差分{seg.diff_ratio:.2%}", "")
         except Exception as e:  # noqa: BLE001
             add("注意", "公式比較", None, "公式ファイルと比較できない",
                 str(e), "展開済みregionファイルか確認する")
@@ -616,7 +672,8 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
     findings.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.offset or 0))
     score = 100
     for f in findings:
-        score -= {"致命": 40, "重大": 20, "注意": 5, "情報": 0}[f.severity]
+        score -= {"致命": 40, "重大": 20, "注意": 5, "未確認": 0,
+                  "情報": 0}[f.severity]
     score = max(score, 0)
     if any(f.severity == "致命" for f in findings):
         verdict = "異常あり（致命的。このままでは起動しない可能性が高い）"
@@ -624,13 +681,15 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
         verdict = "異常あり（破損の疑いが強い）"
     elif any(f.severity == "注意" for f in findings):
         verdict = "要注意（異常未検出だが疑わしい箇所あり）"
+    elif any(f.severity == "未確認" for f in findings):
+        verdict = "要確認（未確認項目あり。破損の証拠はない）"
     else:
         verdict = "異常未検出（通った検査は下記。起動保証ではない）"
 
     recs: list[str] = []
     for f in findings:
-        if f.severity in ("致命", "重大", "注意") and f.recommendation \
-                and f.recommendation not in recs:
+        if f.severity in ("致命", "重大", "注意", "未確認") \
+                and f.recommendation and f.recommendation not in recs:
             recs.append(f.recommendation)
     if not recs:
         recs.append("ダンプ単体では異常が見えない。公式ファイルと比較するか、"
@@ -638,7 +697,8 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
 
     return Diagnosis(
         path=str(path), size=len(data), sha256=bb.sha256(data),
-        verdict=verdict, score=score, findings=findings, regions=health,
+        verdict=verdict, score=score, classification=classification,
+        findings=findings, regions=health,
         recommendations=recs,
         limitations=[
             "Boot Guardの強制有無と信頼の起点はPCHヒューズ側にあり、"
@@ -659,6 +719,7 @@ def diagnosis_to_json(d: Diagnosis) -> str:
 
 def format_diagnosis(d: Diagnosis) -> str:
     lines = [f"判定: {d.verdict}（スコア{d.score}/100）",
+             f"分類: {d.classification}",
              f"サイズ: {bb.fmt_size(d.size)}  SHA-256: {d.sha256}"]
     for r in d.regions:
         lines.append(f"  {r.name:12s} {r.offset:#010x} {bb.fmt_size(r.size):>9s} "

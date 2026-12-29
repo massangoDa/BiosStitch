@@ -58,7 +58,7 @@ def make_image(bios_fill: int, serial: bytes, key: bytes) -> bytes:
     return bytes(img)
 
 
-DUMP = make_image(0xAA, b"ABC1234", b"VWXYZ-12345-ABCDE-67890-FGHIJ")
+DUMP = make_image(0xAA, b"ABC1234", b"BCDFG-HJKMP-QRTVW-XY234-6789B")
 OFFICIAL_BIOS = make_image(0xBB, b"To Be Filled By O.E.M.",
                            b"XXXXX-XXXXX-XXXXX-XXXXX-XXXXX")[0x400000:]
 
@@ -90,7 +90,7 @@ def test_bios_region_only_classification_and_protection(tmp_path):
     assert any("MSDM" in k for k in kinds)
     assert any("MAC" in k for k in kinds)
     # The raw key must never appear in a preview.
-    assert all("VWXYZ" not in p.preview for p in a.protected)
+    assert all("BCDFG" not in p.preview for p in a.protected)
 
     out = tmp_path / "repaired.bin"
     built = bb.synthesize(a, out)
@@ -110,7 +110,7 @@ def test_bios_region_only_classification_and_protection(tmp_path):
 def test_full_image(tmp_path):
     dump = write(tmp_path, "dump.bin", DUMP)
     off = write(tmp_path, "official_full.bin",
-                make_image(0xBB, b"ZZZ9999", b"QQQQQ-11111-WWWWW-22222-EEEEE"))
+                make_image(0xBB, b"ZZZ9999", b"PPPPP-22222-WWWWW-33333-BBBBB"))
     a = bb.analyze(dump, off)
     assert a.classification == "フルSPIイメージ"
     # Descriptor/ME/GbE default to keep even in a full image.

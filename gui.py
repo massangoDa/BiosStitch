@@ -29,8 +29,10 @@ from PySide6.QtWidgets import (
 )
 
 import bios_builder as bb
+import change_predictor as cp
 import content_inspector as ci
 import diagnostics as dg
+import hidden_settings as hset
 import tools_setup
 
 # state -> (symbol, label, light color, dark color)
@@ -41,7 +43,8 @@ STATES = {
     "unknown": ("?", "未確認", "#5F6368", "#B8BDC4"),
     "info": ("i", "情報", "#1F5AA6", "#9CC2F2"),
 }
-SEVERITY_STATE = {"致命": "bad", "重大": "bad", "注意": "warn", "情報": "info"}
+SEVERITY_STATE = {"致命": "bad", "重大": "bad", "注意": "warn",
+                  "未確認": "unknown", "情報": "info"}
 
 
 def state_text(state: str) -> str:
@@ -188,6 +191,8 @@ class MainWindow(QMainWindow):
         self.setMinimumWidth(1280)
         self.analysis: bb.Analysis | None = None
         self.diagnosis: dg.Diagnosis | None = None
+        self.hidden_result: hset.HiddenSettingsResult | None = None
+        self.hidden_prepared: hset.PreparedChange | None = None
         self.worker: Worker | None = None
         self.tools_worker: Worker | None = None
         self.extracted_candidates: list[Path] = []
@@ -318,6 +323,13 @@ class MainWindow(QMainWindow):
         self.clear_rec_btn.setEnabled(False)
         self.clear_rec_btn.setToolTip(
             "置き換える区画のチェックをすべて外し、ダンプのままにします")
+        self.full_base_btn = QPushButton("公式フルbinを土台にキーを移植")
+        self.full_base_btn.setEnabled(False)
+        self.full_base_btn.setToolTip(
+            "公式ファイルがフルSPIイメージのとき、Descriptor/ME/GbE等も"
+            "含めて公式の内容を土台にし、ダンプから検出した個体情報・"
+            "ライセンスキー（シリアル・MAC・Windowsキー・LENV/EVSA/DMI等）"
+            "だけを移植します。個体情報FVはダンプのまま保持します")
         self.build_btn = QPushButton("4. 合成を保存")
         self.build_btn.setEnabled(False)
         self.build_btn.setToolTip(
@@ -342,6 +354,7 @@ class MainWindow(QMainWindow):
                 (self.analyze_btn, self.on_analyze),
                 (self.apply_rec_btn, self.on_apply_recommendations),
                 (self.clear_rec_btn, self.on_clear_recommendations),
+                (self.full_base_btn, self.on_use_full_base),
                 (self.build_btn, self.on_build),
                 (self.cancel_btn, self.on_cancel)):
             btn.clicked.connect(slot)
@@ -430,10 +443,13 @@ class MainWindow(QMainWindow):
             "「置き換える」にチェックした区画だけを公式ファイルの内容に"
             "置き換えます。解析すると推奨区間が自動で選ばれます"
             "（個体情報・NVRAMは残し、コードは新しくする）。BIOS区画の"
-            "下の子行はFVやFV以外の領域で、置き換えは子行のチェックで決まります。"))
+            "下の子行はFVやFV以外の領域で、置き換えは子行のチェックで決まります。"
+            "公式ファイルがフルbinのときは「公式フルbinを土台にキーを移植」で、"
+            "公式側を土台にしてダンプのライセンスキー・個体キーだけを戻せます。"))
         rec_row = QHBoxLayout()
         rec_row.addWidget(self.apply_rec_btn)
         rec_row.addWidget(self.clear_rec_btn)
+        rec_row.addWidget(self.full_base_btn)
         rec_row.addStretch(1)
         seg_layout.addLayout(rec_row)
         self.seg_table = self._table(
@@ -443,7 +459,7 @@ class MainWindow(QMainWindow):
             "区画": "区画名／FV名。BIOSの下の子行はFVやFV以外の領域",
             "番地": "ダンプ内の開始位置（行を選ぶと右端に内容を表示）",
             "サイズ": "置き換える範囲の大きさ",
-            "公式との差分": "公式ファイルと異なるバイトの割合",
+            "公式との差分": "公式ファイルと異なるバイト数と割合（完全一致は「一致」）",
             "推奨": "ツールのおすすめ（解析時に自動選択。「推奨を選び直す」で再適用）",
             "保護": "個体情報を含む位置（ME/GbE/NVRAM等）は既定で保持",
         })
@@ -456,7 +472,8 @@ class MainWindow(QMainWindow):
         prot_layout = QVBoxLayout(prot_tab)
         prot_layout.setContentsMargins(6, 6, 6, 6)
         prot_layout.addWidget(self._hint_label(
-            "個体情報（シリアル・キー・MACアドレス等）を含む範囲です。"
+            "個体情報・ライセンスキー（シリアル・MACアドレス・Windowsキー・"
+            "MSDM/SLIC・LENV/EVSA/DMIストア等）を含む範囲です。"
             "チェックした範囲は合成時にダンプの値へ戻します。通常は全て"
             "チェックのままで構いません。"))
         self.prot_table = self._table(
@@ -474,6 +491,92 @@ class MainWindow(QMainWindow):
             self.on_protected_selected)
         prot_layout.addWidget(self.prot_table, stretch=1)
         self.center_tabs.addTab(prot_tab, "個体情報の保護")
+
+        # ---- hidden settings (detection + guarded enabling) ----
+        hidden_tab = QWidget()
+        hidden_layout = QVBoxLayout(hidden_tab)
+        hidden_layout.setContentsMargins(6, 6, 6, 6)
+        hidden_layout.addWidget(self._hint_label(
+            "HII/IFRから隠し設定を検出し、表示状態（表示中／常に非表示／"
+            "条件つき非表示／到達不能／不明）と根拠つきの危険度を判定します。"
+            "「表示する」（IFR条件のパッチ）と「値を変える」（NVRAMだけを"
+            "書き換え）は別操作で、同時には行いません。危険度が「禁止」「不明」"
+            "の項目は適用できません。1回の適用は1項目で、一致する2回分の"
+            "バックアップ・正常起動時のダンプ・SPI復旧確認・差分確認が"
+            "すべて必須です。"))
+        hidden_btn_row = QHBoxLayout()
+        self.hidden_detect_btn = QPushButton("ダンプから隠し設定を検出")
+        self.hidden_detect_btn.setToolTip(
+            "ダンプ内のFV/FFSを展開し、HII forms/stringsを解析します"
+            "（読み取り専用。元ファイルは変更しません）")
+        self.hidden_detect_btn.clicked.connect(self.on_detect_hidden)
+        hidden_btn_row.addWidget(self.hidden_detect_btn)
+        self.hidden_status = QLabel("未検出")
+        self.hidden_status.setWordWrap(True)
+        hidden_btn_row.addWidget(self.hidden_status, stretch=1)
+        hidden_layout.addLayout(hidden_btn_row)
+        self.hidden_table = self._table(
+            ["表示状態", "危険度", "項目名", "フォーム", "変数",
+             "オフセット", "理由/根拠"])
+        self._set_header_tooltips(self.hidden_table, {
+            "表示状態": "表示中／常に非表示／条件つき非表示／到達不能／不明",
+            "危険度": "禁止／高／中／低／不明（根拠は「理由/根拠」列）",
+            "項目名": "HIIのPrompt文字列（優先言語）",
+            "フォーム": "FormSetのフォーム名",
+            "変数": "VarStoreの変数名",
+            "オフセット": "変数内オフセット",
+            "理由/根拠": "非表示の理由・危険度の根拠",
+        })
+        self.hidden_table.itemSelectionChanged.connect(
+            self.on_hidden_selected)
+        hidden_layout.addWidget(self.hidden_table, stretch=1)
+        prep_row = QHBoxLayout()
+        prep_row.addWidget(QLabel("操作:"))
+        self.hidden_mode = QComboBox()
+        self.hidden_mode.addItem("表示する（IFRの条件をパッチ）", hset.MODE_SHOW)
+        self.hidden_mode.addItem("値を変える（NVRAMだけを書き換え）",
+                                 hset.MODE_VALUE)
+        prep_row.addWidget(self.hidden_mode)
+        prep_row.addWidget(QLabel("変更後の値:"))
+        self.hidden_value_edit = QLineEdit()
+        self.hidden_value_edit.setPlaceholderText(
+            "値を変えるときだけ入力（例: 1 / Off / 有効）")
+        prep_row.addWidget(self.hidden_value_edit, stretch=1)
+        self.hidden_prepare_btn = QPushButton("差分を準備して確認")
+        self.hidden_prepare_btn.setEnabled(False)
+        self.hidden_prepare_btn.clicked.connect(self.on_prepare_hidden)
+        prep_row.addWidget(self.hidden_prepare_btn)
+        hidden_layout.addLayout(prep_row)
+        backup_row = QHBoxLayout()
+        backup_row.addWidget(QLabel("バックアップ1:"))
+        self.hidden_backup1_edit = QLineEdit()
+        backup_row.addWidget(self.hidden_backup1_edit, stretch=1)
+        b1_btn = QPushButton("…")
+        b1_btn.clicked.connect(lambda: self._pick(
+            self.hidden_backup1_edit, "BIOSダンプ (*.bin *.rom);;すべて (*)"))
+        backup_row.addWidget(b1_btn)
+        backup_row.addWidget(QLabel("バックアップ2:"))
+        self.hidden_backup2_edit = QLineEdit()
+        backup_row.addWidget(self.hidden_backup2_edit, stretch=1)
+        b2_btn = QPushButton("…")
+        b2_btn.clicked.connect(lambda: self._pick(
+            self.hidden_backup2_edit, "BIOSダンプ (*.bin *.rom);;すべて (*)"))
+        backup_row.addWidget(b2_btn)
+        hidden_layout.addLayout(backup_row)
+        confirm_row = QHBoxLayout()
+        self.hidden_working_chk = QCheckBox(
+            "正常に起動する状態で取得したダンプである")
+        self.hidden_spi_chk = QCheckBox(
+            "SPIプログラマで復旧できることを確認した")
+        confirm_row.addWidget(self.hidden_working_chk)
+        confirm_row.addWidget(self.hidden_spi_chk)
+        confirm_row.addStretch(1)
+        hidden_layout.addLayout(confirm_row)
+        hidden_layout.addWidget(self._hint_label(
+            "一覧の行を選ぶと右に全項目（項目名／現在値／変更後／非表示の理由／"
+            "危険度／根拠／戻し方）を表示します。適用時は変更前後の差分を"
+            "確認画面で確認し、別ファイルとして保存します。"))
+        self.center_tabs.addTab(hidden_tab, "隠し設定")
 
         self.center_tabs.setTabEnabled(1, False)
         self.center_tabs.setTabEnabled(2, False)
@@ -671,6 +774,11 @@ class MainWindow(QMainWindow):
         else:
             self.center_tabs.setTabText(1, "比較・置き換え")
             self.center_tabs.setTabText(2, "個体情報の保護")
+        if self.hidden_result is not None:
+            self.center_tabs.setTabText(
+                3, f"隠し設定（{len(self.hidden_result.items)}件）")
+        else:
+            self.center_tabs.setTabText(3, "隠し設定")
 
     def _path_field(self, layout, label, tooltip) -> QLineEdit:
         name = QLabel(label)
@@ -717,6 +825,7 @@ class MainWindow(QMainWindow):
         self.cancel_btn.setEnabled(True)
         for btn in self.workflow_buttons:
             btn.setEnabled(False)
+        self.full_base_btn.setEnabled(False)
         self.worker = Worker(fn)
         self.worker.progress.connect(self.say)
         self.worker.done.connect(lambda result: self._job_done(on_done, result))
@@ -945,7 +1054,7 @@ class MainWindow(QMainWindow):
             f"区画: {seg.name.strip()}\n"
             f"番地: 0x{seg.dump_offset:08x} から {bb.fmt_size(seg.size)}\n"
             f"公式側: {'対応なし' if seg.official_offset is None else f'0x{seg.official_offset:08x}'}\n"
-            f"差分: {'-' if seg.diff_ratio is None else f'{seg.diff_ratio:.2%}'}\n"
+            f"差分: {bb.fmt_diff(seg.diff_ratio, seg.diff_bytes)}\n"
             f"推奨: {seg.recommendation}\n"
             f"保護: {'あり' if seg.protected else 'なし'}\n"
             f"備考: {seg.note or '（なし）'}")
@@ -1060,11 +1169,18 @@ class MainWindow(QMainWindow):
         def work():
             out, _checks = bb.build_output_bytes(
                 snapshot, dump=dump_bytes, official=official_bytes)
+            try:
+                predictions = cp.predict_changes(
+                    dump_bytes, out, protected=snapshot.protected)
+            except Exception as e:  # noqa: BLE001 - never break preview
+                predictions = cp.PredictionResult(
+                    notes=[f"予測の計算に失敗: {e}"])
             return (out,
                     bb.count_changed_bytes(dump_bytes, out),
                     bb.changed_ranges(dump_bytes, out),
                     bb.sha256(out),
-                    dg.verify_bootability(out))
+                    dg.verify_bootability(out),
+                    predictions)
 
         request = (gen, key, work)
         if self._preview_job is not None and self._preview_job.isRunning():
@@ -1108,7 +1224,7 @@ class MainWindow(QMainWindow):
         result = self._preview_result
         if result is None:
             return
-        out, changed, ranges, digest, boot_checks = result
+        out, changed, ranges, digest, boot_checks, predictions = result
         chosen = sorted((s for s in a.segments if s.replace),
                         key=lambda s: s.dump_offset)
         lines = self._preview_header_lines(a)
@@ -1132,8 +1248,11 @@ class MainWindow(QMainWindow):
         if risky:
             lines.append(f"✕ 保護区画を置き換える: {', '.join(risky)}")
         lines.append(f"出力サイズ: {bb.fmt_size(len(out))}（ダンプと同じ）")
+        changed_ratio = changed / max(len(out), 1)
+        changed_pct = ("<0.01%" if 0 < changed_ratio < 0.0001
+                       else f"{changed_ratio:.2%}")
         lines.append(f"変化するバイト: {changed:,} B"
-                     f"（{changed / max(len(out), 1):.2%}）")
+                     + ("（一致）" if changed == 0 else f"（{changed_pct}）"))
         lines.append(f"出力のSHA-256: {digest}")
         if self.output_path:
             lines.append(f"保存済み: {self.output_path}")
@@ -1150,6 +1269,8 @@ class MainWindow(QMainWindow):
         lines.append("")
         lines.extend(self._boot_check_lines(boot_checks))
         lines.append("")
+        lines.extend(cp.format_predictions(predictions))
+        lines.append("")
         lines.append("この内容で保存するには「4. 合成を保存」を押します。"
                      if chosen else
                      "置き換える区画を選ぶと、変化する内容がここに表示されます。")
@@ -1165,7 +1286,7 @@ class MainWindow(QMainWindow):
             # debounced refresh will compute the newer selection.
             self._schedule_preview()
             return
-        out, _changed, ranges, _digest, _boot = result
+        out, _changed, ranges, _digest, _boot, _pred = result
         self._preview_bytes = out
         self._preview_ranges = ranges
         self._preview_result = result
@@ -1443,6 +1564,15 @@ class MainWindow(QMainWindow):
         dump_key = self._source_key(dump, official)[0]
         if not dump:
             self._auto_diag_key = None
+        if self.hidden_result is not None and (
+                not dump or Path(self.hidden_result.path).resolve()
+                != Path(dump).resolve()):
+            self.hidden_result = None
+            self.hidden_prepared = None
+            if hasattr(self, "hidden_table"):
+                self.hidden_table.setRowCount(0)
+                self.hidden_status.setText("未検出")
+            self._update_tab_titles()
         if self.diagnosis is not None:
             same = (dump_key is not None
                     and Path(self.diagnosis.path).resolve()
@@ -1483,6 +1613,7 @@ class MainWindow(QMainWindow):
         self.center_tabs.setTabEnabled(2, False)
         self.apply_rec_btn.setEnabled(False)
         self.clear_rec_btn.setEnabled(False)
+        self.full_base_btn.setEnabled(False)
         self._invalidate_preview()
         self._update_tab_titles()
         self._refresh_tree()
@@ -1560,12 +1691,18 @@ class MainWindow(QMainWindow):
         self.diag_table.setRowCount(0)
         self.seg_table.setRowCount(0)
         self.prot_table.setRowCount(0)
+        self.hidden_result = None
+        self.hidden_prepared = None
+        if hasattr(self, "hidden_table"):
+            self.hidden_table.setRowCount(0)
+            self.hidden_status.setText("未検出")
         self.center_tabs.setTabEnabled(1, False)
         self.center_tabs.setTabEnabled(2, False)
         self.center_tabs.setCurrentIndex(0)
         self._update_tab_titles()
         self.apply_rec_btn.setEnabled(False)
         self.clear_rec_btn.setEnabled(False)
+        self.full_base_btn.setEnabled(False)
         self.detail.setPlainText("診断が終わると、ここに根拠を表示する")
         self.inspector_address = None
         self._invalidate_preview()
@@ -1651,6 +1788,9 @@ class MainWindow(QMainWindow):
             can_edit = bool(self.analysis and self.analysis.synthesizable)
             self.apply_rec_btn.setEnabled(can_edit)
             self.clear_rec_btn.setEnabled(can_edit)
+            self.full_base_btn.setEnabled(
+                can_edit
+                and self.analysis.classification == "フルSPIイメージ")
 
     # ------------------------------------------------------------- diagnose
     def on_diagnose(self) -> None:
@@ -1675,7 +1815,7 @@ class MainWindow(QMainWindow):
         for f in d.findings:
             counts[SEVERITY_STATE[f.severity]] += 1
         self.conclusion.setText(
-            f"結論: {d.verdict}　"
+            f"分類: {d.classification}　結論: {d.verdict}　"
             + "　".join(f"{state_text(s)} {counts[s]}"
                         for s in ("bad", "warn", "ok", "unknown")))
         # Region map from diagnosis regions; state from findings inside.
@@ -1925,7 +2065,7 @@ class MainWindow(QMainWindow):
                 check.setToolTip(s.note)
             self.seg_table.setItem(row, 0, check)
             values = [s.name, f"0x{s.dump_offset:08x}", bb.fmt_size(s.size),
-                      "-" if s.diff_ratio is None else f"{s.diff_ratio:.2%}",
+                      bb.fmt_diff(s.diff_ratio, s.diff_bytes),
                       s.recommendation, "保護" if s.protected else ""]
             for col, v in enumerate(values, start=1):
                 item = QTableWidgetItem(v)
@@ -1996,6 +2136,26 @@ class MainWindow(QMainWindow):
             self._filling = was_filling
         self._update_build_state()
         self.say("すべての区画を「残す」にした（ダンプのまま）")
+
+    def on_use_full_base(self) -> None:
+        """Official full image as base, dump license/identity keys transplanted."""
+        a = self.analysis
+        if not a:
+            return
+        try:
+            bb.select_official_full_base(a)
+        except ValueError as e:
+            QMessageBox.warning(self, "対象外", str(e))
+            return
+        self._fill_segments()
+        self._update_build_state()
+        self._update_next_step()
+        kept_fv = sum(1 for s in a.segments
+                      if s.kind == "fv" and s.protected)
+        self.say("公式フルbinを土台にした: 公式側の区画・FV・ギャップを"
+                 "置き換え、個体情報FV "
+                 f"{kept_fv}件と保護範囲 {len(a.protected)}件"
+                 "（ライセンス/個体キー）をダンプから移植する")
 
     def _selected_replacements(self) -> list[bb.Segment]:
         a = self.analysis
@@ -2181,6 +2341,244 @@ class MainWindow(QMainWindow):
         row.addWidget(copy_btn)
         row.addWidget(close_btn)
         dlg_layout.addLayout(row)
+        dialog.exec()
+
+    # ------------------------------------------------------ hidden settings
+    def on_detect_hidden(self) -> None:
+        dump = self.dump_edit.text().strip()
+        if not dump or not Path(dump).is_file():
+            QMessageBox.warning(self, "未選択",
+                                "ダンプファイルを先に開いてください")
+            return
+        self.log_box.setChecked(True)
+        self.say(f"隠し設定を検出中: {Path(dump).name}")
+        self._run(
+            lambda _cancel, progress: (
+                progress("HII/IFRを走査中…"),
+                hset.detect_hidden_settings(dump))[1],
+            self._hidden_detected, label="隠し設定を検出中")
+
+    def _hidden_detected(self, result: hset.HiddenSettingsResult) -> None:
+        self.hidden_result = result
+        self.hidden_prepared = None
+        table = self.hidden_table
+        table.setSortingEnabled(False)
+        table.setRowCount(len(result.items))
+        for row, item in enumerate(result.items):
+            vals = [
+                item.display_state, item.risk, item.prompt,
+                item.form_title, item.var_name or "-",
+                "-" if item.offset is None else f"0x{item.offset:x}",
+                item.hidden_reason or item.risk_reason,
+            ]
+            for col, val in enumerate(vals):
+                cell = QTableWidgetItem(str(val))
+                cell.setData(Qt.ItemDataRole.UserRole, item)
+                if col == 0:
+                    color = {"bad": "#B3261E", "warn": "#8A5A00",
+                             "ok": "#1E6B3A", "unknown": "#5F6368",
+                             "info": "#1F5AA6"}
+                    st = ("bad" if item.risk == hset.RISK_PROHIBITED else
+                          "warn" if item.risk == hset.RISK_HIGH else
+                          "ok" if item.display_state == hset.DISPLAY_VISIBLE
+                          else "unknown")
+                    cell.setForeground(QColor(color[st]))
+                if col == 5:
+                    cell.setFont(QFont("monospace"))
+                table.setItem(row, col, cell)
+        table.setSortingEnabled(True)
+        self.hidden_status.setText(
+            f"検出 {len(result.items)}件 / モジュール {len(result.modules)}件"
+            + (f" / 警告 {len(result.warnings)}件" if result.warnings else ""))
+        for w in result.warnings:
+            self.say(f"隠し設定 警告: {w}")
+        states = {}
+        for it in result.items:
+            states[it.display_state] = states.get(it.display_state, 0) + 1
+        self.say("隠し設定の内訳: " + ", ".join(
+            f"{k}={v}" for k, v in sorted(states.items())))
+        self.center_tabs.setTabEnabled(3, True)
+        self.center_tabs.setCurrentIndex(3)
+        self._update_tab_titles()
+        if result.items:
+            self.hidden_table.selectRow(0)
+        else:
+            self.detail.setPlainText(
+                "HII/IFRの設定項目を検出できなかった。\n"
+                + ("\n".join(result.warnings) if result.warnings else
+                   "Tiano圧縮やベンダ独自形式の可能性がある"))
+        self.hidden_prepare_btn.setEnabled(bool(result.items))
+
+    def _selected_hidden_item(self) -> hset.SettingItem | None:
+        rows = self.hidden_table.selectionModel().selectedRows() \
+            if self.hidden_table.selectionModel() else []
+        if rows:
+            cell = self.hidden_table.item(rows[0].row(), 0)
+            if cell is not None:
+                return cell.data(Qt.ItemDataRole.UserRole)
+        cur = self.hidden_table.currentRow()
+        if cur >= 0:
+            cell = self.hidden_table.item(cur, 0)
+            if cell is not None:
+                return cell.data(Qt.ItemDataRole.UserRole)
+        return None
+
+    def on_hidden_selected(self) -> None:
+        item = self._selected_hidden_item()
+        if item is None:
+            return
+        self.set_inspector(item.module_offset,
+                           f"隠し設定: {item.prompt or item.module_name}")
+        self.detail.setPlainText(hset.format_item_report(item))
+        self.hidden_prepare_btn.setEnabled(True)
+
+    def on_prepare_hidden(self) -> None:
+        item = self._selected_hidden_item()
+        dump = self.dump_edit.text().strip()
+        if item is None or not dump or not Path(dump).is_file():
+            QMessageBox.warning(self, "未選択",
+                                "ダンプと対象項目を選択してください")
+            return
+        mode = self.hidden_mode.currentData()
+        value = self.hidden_value_edit.text().strip()
+        self.say(f"隠し設定の変更を準備中: {item.prompt or item.form_guid} "
+                 f"({self.hidden_mode.currentText()})")
+
+        def work(_cancel, progress):
+            data = Path(dump).read_bytes()
+            if mode == hset.MODE_SHOW:
+                return hset.prepare_show(data, item)
+            progress(f"新しい値: {value!r}（数値・選択肢名・有効/無効）")
+            return hset.prepare_value(data, item, value)
+
+        self._run(work, self._hidden_prepared, label="変更の差分を準備中")
+
+    def _hidden_prepared(self, prep: hset.PreparedChange) -> None:
+        self.hidden_prepared = prep
+        self.detail.setPlainText(prep.report())
+        if not prep.allowed:
+            QMessageBox.warning(
+                self, "適用できない",
+                "この変更は適用できない:\n\n"
+                + "\n".join(f"- {r}" for r in prep.refusal_reasons)
+                + "\n\n" + prep.report())
+            return
+        # Show the full before/after diff and require confirmation.
+        dialog = QDialog(self)
+        dialog.setWindowTitle("変更前後の差分の確認")
+        dlg_layout = QVBoxLayout(dialog)
+        label = QLabel(
+            "以下の変更を適用します。1回の適用は1項目です。"
+            "表示する操作と値の変更は同時に行いません。")
+        label.setWordWrap(True)
+        dlg_layout.addWidget(label)
+        text = QTextEdit(readOnly=True)
+        text.setFont(QFont("monospace", 9))
+        text.setPlainText(prep.report())
+        dlg_layout.addWidget(text)
+        diff_chk = QCheckBox("変更前後の差分を確認した")
+        dlg_layout.addWidget(diff_chk)
+        row = QHBoxLayout()
+        ok_btn = QPushButton("この内容で適用へ進む")
+        ok_btn.setEnabled(False)
+        diff_chk.toggled.connect(ok_btn.setEnabled)
+        cancel_btn = QPushButton("やめる")
+        ok_btn.clicked.connect(dialog.accept)
+        cancel_btn.clicked.connect(dialog.reject)
+        row.addWidget(ok_btn)
+        row.addWidget(cancel_btn)
+        dlg_layout.addLayout(row)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self.say("隠し設定の適用をキャンセルした")
+            return
+        dump = self.dump_edit.text().strip()
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        default = str(Path(dump).parent /
+                      f"{Path(dump).stem}_setting_{stamp}.bin")
+        output, _ = QFileDialog.getSaveFileName(
+            self, "変更後のファイルを保存", default, "BIOSイメージ (*.bin)")
+        if not output:
+            return
+        backups = [b for b in (self.hidden_backup1_edit.text().strip(),
+                               self.hidden_backup2_edit.text().strip()) if b]
+        self._run(
+            lambda _cancel, progress: (
+                progress("適用条件を確認して保存中…"),
+                hset.apply_change(
+                    prep, dump, output, backup_paths=backups,
+                    dump_from_working_state=self.hidden_working_chk.isChecked(),
+                    spi_recovery_confirmed=self.hidden_spi_chk.isChecked(),
+                    diff_confirmed=True))[1],
+            self._hidden_applied, label="隠し設定を適用中")
+
+    def _hidden_applied(self, rec: hset.ApplyRecord) -> None:
+        self.say(f"隠し設定を適用した: {rec.output_path}")
+        self.say(f"SHA-256: {rec.output_sha256}")
+        self.say(f"記録: {rec.record_path}")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("適用完了・起動確認の記録")
+        dlg_layout = QVBoxLayout(dialog)
+        info = QLabel(
+            f"保存先: {rec.output_path}\nSHA-256: {rec.output_sha256}\n"
+            f"記録: {rec.record_path}\n\n"
+            "実際に起動を確認した結果を記録してください"
+            "（起動確認の結果は1回の適用ごとに記録します）。")
+        info.setWordWrap(True)
+        dlg_layout.addWidget(info)
+        res_row = QHBoxLayout()
+        res_row.addWidget(QLabel("起動確認:"))
+        boot_combo = QComboBox()
+        boot_combo.addItems([hset.BOOT_UNKNOWN, hset.BOOT_OK,
+                             hset.BOOT_FAILED])
+        res_row.addWidget(boot_combo)
+        note_edit = QLineEdit()
+        note_edit.setPlaceholderText("メモ（任意）")
+        res_row.addWidget(note_edit, stretch=1)
+        dlg_layout.addLayout(res_row)
+        btn_row = QHBoxLayout()
+        record_btn = QPushButton("結果を記録")
+        revert_btn = QPushButton("元に戻す（戻しファイルを保存）")
+        close_btn = QPushButton("閉じる")
+
+        def save_result() -> None:
+            updated = hset.record_boot_result(
+                rec.record_path, boot_combo.currentText(),
+                note_edit.text().strip())
+            self.say(f"起動確認の結果を記録: {updated.boot_check_result}"
+                     + (f"（{updated.boot_check_note}）"
+                        if updated.boot_check_note else ""))
+            QMessageBox.information(self, "記録した",
+                                    f"起動確認: {updated.boot_check_result}")
+
+        def do_revert() -> None:
+            default = str(Path(rec.output_path).with_name(
+                Path(rec.output_path).stem + "_reverted.bin"))
+            path, _ = QFileDialog.getSaveFileName(
+                self, "元に戻したファイルを保存", default,
+                "BIOSイメージ (*.bin)")
+            if not path:
+                return
+            try:
+                rev = hset.revert_change(rec.record_path, path)
+            except hset.ApplicationRefused as e:
+                QMessageBox.warning(self, "戻せない", str(e))
+                return
+            self.say(f"元に戻した: {rev.output_path} "
+                     f"SHA-256 {rev.sha256} "
+                     f"（元ファイルと一致={rev.matches_original}）")
+            QMessageBox.information(
+                self, "元に戻した",
+                f"{rev.output_path}\nSHA-256: {rev.sha256}\n"
+                f"元のファイルと一致: {'はい' if rev.matches_original else 'いいえ'}")
+
+        record_btn.clicked.connect(save_result)
+        revert_btn.clicked.connect(do_revert)
+        close_btn.clicked.connect(dialog.accept)
+        btn_row.addWidget(record_btn)
+        btn_row.addWidget(revert_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(close_btn)
+        dlg_layout.addLayout(btn_row)
         dialog.exec()
 
     def closeEvent(self, event) -> None:

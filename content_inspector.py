@@ -43,6 +43,10 @@ SIGNATURES = [
     (b"__PMSG__", "Boot Guard BPM署名"),
     (b"_FIT_", "FIT（Firmware Interface Table）"),
     (b"MSDM", "ACPI MSDM（Windowsキー格納）"),
+    (b"SLIC", "ACPI SLIC（OEMライセンス）"),
+    (b"LENV", "Lenovo LENV（個体情報/OA3キー）"),
+    (b"EVSA", "Phoenix EVSA（NVRAM変数）"),
+    (b"$DMI", "Insyde DMIストア（個体情報）"),
     (b"_SM3_", "SMBIOS 3.xアンカー"),
     (b"_SM_", "SMBIOSアンカー"),
     (b"MZ", "PE/COFF実行ファイル候補"),
@@ -276,6 +280,15 @@ def describe_address(data: bytes, offset: int,
             lines.append("  変化バイト: " + ", ".join(parts)
                          + (f" …他{len(diffs) - len(shown)}バイト"
                             if len(diffs) > len(shown) else ""))
+            try:
+                import change_predictor as cp
+                meaning = cp.explain_window(
+                    data, after, start, end, offset, protected=protected)
+            except Exception:  # noqa: BLE001 - explanation is best-effort
+                meaning = []
+            if meaning:
+                lines.append("変化の意味（推定）:")
+                lines.extend(f"  {m}" for m in meaning)
             lines.append("  16進表示: 変化した16バイト行だけ『< 前』『> 後』の"
                          "2行、同じ行は1行で表示。色付きが変化したバイト")
         else:

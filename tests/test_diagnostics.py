@@ -211,11 +211,124 @@ def test_truncated_size(tmp_path):
     assert any("サイズ" in f.title for f in d.findings)
 
 
-def test_me_without_fpt(tmp_path):
+def test_me_without_fpt_signature_is_unconfirmed(tmp_path):
     img = healthy()
-    img[0x10000:0x400000] = b"\x5a" * 0x3F0000
+    img[0x10010:0x10014] = b"\x00" * 4  # erase the $FPT signature only
     d = run(tmp_path, img)
-    assert any("$FPT" in f.title and f.severity == "重大" for f in d.findings)
+    assert any("$FPT" in f.title and f.severity == "未確認"
+               for f in d.findings), dg.format_diagnosis(d)
+    assert not any("$FPT" in f.title and f.severity == "重大"
+                   for f in d.findings)
+    assert d.details["me"]["me_status"] == "未確認"
+
+
+def test_me_all_ff_is_major(tmp_path):
+    img = healthy()
+    img[0x10000:0x400000] = b"\xff" * 0x3F0000
+    d = run(tmp_path, img)
+    assert any(f.severity == "重大" and f.area == "ME/CSME"
+               for f in d.findings), dg.format_diagnosis(d)
+    assert not any(f.severity == "致命" and f.area == "ME/CSME"
+                   for f in d.findings)
+
+
+def test_me_ifwi_layout_fpt_on_data_partition(tmp_path):
+    # IFWI layout: 16-byte ROM bypass vector at +0x00, data partition
+    # offset at +0x10, $FPT inside the data partition at +0x1000.
+    img = healthy()
+    me = 0x10000
+    me_size = 0x3F0000
+    img[me:me + me_size] = (bytes(range(256)) * (me_size // 256 + 1))[:me_size]
+    img[me:me + 0x10] = b"\xff" * 0x10
+    struct.pack_into("<I", img, me + 0x10, 0x1000)   # data partition offset
+    struct.pack_into("<I", img, me + 0x14, 0x60000)  # data partition size
+    struct.pack_into("<I", img, me + 0x18, 0x2000)   # boot partition offset
+    struct.pack_into("<I", img, me + 0x1C, 0x20000)  # boot partition size
+    fpt = me + 0x1000
+    img[fpt:fpt + 4] = b"$FPT"
+    struct.pack_into("<I", img, fpt + 4, 2)
+    img[fpt + 8] = 0x20
+    img[fpt + 9] = 0x10
+    img[fpt + 0x0A] = 0x20
+    entries = [("FTPR", 0x1000, 0x20000),
+               ("MFS ", 0x21000, 0x40000)]
+    for i, (name, off, size) in enumerate(entries):
+        e = fpt + 0x20 + i * 0x20
+        img[e:e + 32] = b"\x00" * 32
+        img[e:e + 4] = name.encode()
+        struct.pack_into("<I", img, e + 4, 0xFFFFFFFF)
+        struct.pack_into("<II", img, e + 8, off, size)
+    # Partition offsets are relative to the data partition base (+0x1000).
+    ftpr = me + 0x1000 + 0x1000
+    img[ftpr:ftpr + 4] = b"$CPD"
+    struct.pack_into("<I", img, ftpr + 4, 1)
+    img[ftpr + 8] = 1
+    img[ftpr + 9] = 1
+    img[ftpr + 0x0A] = 0x10
+    img[ftpr + 0x0C:ftpr + 0x10] = b"FTPR"
+    e = ftpr + 0x10
+    img[e:e + 24] = b"\x00" * 24
+    img[e:e + 8] = b"FTPR.man"
+    struct.pack_into("<II", img, e + 0x0C, 0x1000, 0x400)
+    man = ftpr + 0x1000
+    img[man:man + 0x400] = b"\x00" * 0x400
+    struct.pack_into("<I", img, man + 8, 0x10000)
+    struct.pack_into("<I", img, man + 0x10, 0x8086)
+    img[man + 0x1C:man + 0x20] = b"$MN2"
+    struct.pack_into("<HHHH", img, man + 0x24, 11, 8, 50, 3425)
+    mfs = me + 0x1000 + 0x21000
+    struct.pack_into("<I", img, mfs, 0x877855AA)
+    img[mfs + 4] = 0x0A
+    d = run(tmp_path, img)
+    normal = [f for f in d.findings if f.title == "$FPT正常"]
+    assert normal, dg.format_diagnosis(d)
+    assert "ME+0x1000" in normal[0].detail and "IFWI" in normal[0].detail
+    assert d.details["me"]["me_status"] == "正常"
+    assert d.details["me"]["me_version"] == "11.8.50.3425"
+    assert d.details["me"]["me_sku_hint"] == "Consumer"
+    assert not any(f.severity == "重大" for f in d.findings), \
+        dg.format_diagnosis(d)
+
+
+def test_fpt_entry_count_abnormal_is_warning(tmp_path):
+    img = healthy()
+    struct.pack_into("<I", img, 0x10010 + 4, 200)
+    d = run(tmp_path, img)
+    fpt = [f for f in d.findings if "$FPT" in f.title]
+    assert any(f.severity == "注意" for f in fpt), dg.format_diagnosis(d)
+    assert not any(f.severity == "重大" for f in fpt)
+    warn = next(f for f in fpt if f.severity == "注意")
+    assert "差し替え" not in warn.recommendation
+    assert "置き換え" not in warn.recommendation
+    assert d.details["me"]["me_status"] == "注意"
+
+
+def test_region_one_byte_diff_shows_count():
+    from test_bios_builder import DUMP
+    import bios_builder as bb
+    official = bytearray(DUMP[0x400000:])
+    official[0x100] ^= 0xFF
+    assert bb.count_changed_bytes(DUMP[0x400000:], bytes(official)) == 1
+    # Formatting helper used by the GUI/diagnosis: shows bytes, not 0.00%.
+    ratio = 1 / len(official)
+    assert bb.fmt_diff(ratio, 1) == "1 B (<0.01%)"
+    assert bb.fmt_diff(0.0, 0) == "一致"
+
+
+def test_update_file_without_descriptor_skips_capacity_fit(tmp_path):
+    size = 0x180000 + 0x123  # not a chip capacity
+    img = bytearray((bytes(range(256)) * (size // 256 + 1))[:size])
+    fit = size - 0x100
+    img[fit:fit + 8] = b"_FIT_   "
+    img[fit + 8:fit + 11] = (0).to_bytes(3, "little")  # bogus count
+    d = run(tmp_path, img)
+    assert d.classification == "更新用/部分ファイル"
+    assert not any(f.severity in ("致命", "重大") for f in d.findings), \
+        dg.format_diagnosis(d)
+    assert not any("チップ容量" in f.title for f in d.findings)
+    assert not any("FITヘッダが異常" in f.title for f in d.findings)
+    assert not any("リセットベクタ" in f.title for f in d.findings)
+    assert "更新用/部分ファイル" in dg.format_diagnosis(d)
 
 
 def test_bad_fv_checksum(tmp_path):

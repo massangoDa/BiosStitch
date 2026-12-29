@@ -30,11 +30,11 @@ def test_describe_fv_and_diff_and_redaction():
     assert "変化バイト:" in text
     # The raw serial/key must never reach the screen.
     assert "ABC1234" not in text
-    assert "VWXYZ-12345" not in text
+    assert "BCDFG-HJKMP" not in text
 
 
 def test_redact_key_and_serial():
-    assert "VWXYZ" not in ci.redact("key VWXYZ-12345-ABCDE-67890-FGHIJ end")
+    assert "VWXYP" not in ci.redact("key VWXYP-QRTVW-XY234-6789B-CDFGH end")
     assert "ABC1234" not in ci.redact("Service Tag: ABC1234")
 
 

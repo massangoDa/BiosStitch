@@ -149,11 +149,135 @@ def _manifest_version(data: bytes, start: int, limit: int):
         pos += 4
 
 
+FPT_MAX_ENTRIES = 128
+FPT_ENTRY_SIZE = 0x20
+
+
+def _validate_fpt(data: bytes, me: bb.Region,
+                  fpt_abs: int) -> tuple[bool, str, dict | None]:
+    """Structurally validate a $FPT header and its partition entries.
+
+    A signature match alone is not enough: the header, entry count,
+    header length and entry table must fit inside the ME region, and
+    each used entry's offset/length must stay within the region.
+    """
+    end = me.base + me.size
+    if fpt_abs < me.base or fpt_abs + 0x20 > end:
+        return False, "ヘッダがME領域外", None
+    num = struct.unpack_from("<I", data, fpt_abs + 4)[0]
+    if not (1 <= num <= FPT_MAX_ENTRIES):
+        return False, (f"エントリ数={num}"
+                       f"（1〜{FPT_MAX_ENTRIES}の範囲外）"), None
+    hdr_len = data[fpt_abs + 0x0A]
+    if hdr_len < 0x20:
+        return False, f"ヘッダ長={hdr_len:#x}（0x20未満）", None
+    if fpt_abs + hdr_len > end:
+        return False, f"ヘッダ長={hdr_len:#x}がME領域外", None
+    if fpt_abs + hdr_len + num * FPT_ENTRY_SIZE > end:
+        return False, f"エントリ表 {num}件がME領域外", None
+
+    entries = []
+    for i in range(num):
+        e = fpt_abs + hdr_len + i * FPT_ENTRY_SIZE
+        name = data[e:e + 4].decode(errors="replace").strip(" \x00")
+        off, size = struct.unpack_from("<II", data, e + 8)
+        flags = struct.unpack_from("<I", data, e + 0x1C)[0]
+        if (flags >> 24) & 0xFF == 0xFF:
+            continue  # invalid/unused entry: not a real partition
+        if off == 0 and size == 0:
+            continue  # placeholder (DLMP/ROMB/ISHC etc.): normal
+        for label, value in (("offset", off), ("length", size)):
+            if value in (0, 0xFFFFFFFF):
+                continue
+            if value > me.size:
+                return False, (f"entry{i}({name or '?'}).{label}="
+                               f"{value:#x} がME領域サイズ"
+                               f"{me.size:#x}を超過"), None
+        if off not in (0, 0xFFFFFFFF) and size not in (0, 0xFFFFFFFF) \
+                and off + size > me.size:
+            return False, (f"entry{i}({name or '?'}) offset+length="
+                           f"{off + size:#x} がME領域サイズ"
+                           f"{me.size:#x}を超過"), None
+        entries.append({"name": name, "offset": off, "size": size,
+                        "flags": flags})
+    return True, "", {"num": num, "hdr_len": hdr_len, "entries": entries}
+
+
+def find_fpt(data: bytes, me: bb.Region) -> dict:
+    """Locate a structurally valid $FPT inside the ME/CSME region.
+
+    Search order follows the region structure rather than one fixed
+    layout: legacy offsets from the region start (0x00 / 0x10), the
+    IFWI layout table's data partition offset p (p and p+0x10), then a
+    full-region scan on 0x10 boundaries for generation differences.
+    Every signature hit is validated; the first valid candidate wins
+    and its position/format is recorded.
+    """
+    if me.size < 4:
+        return {"found": False, "valid": False, "candidate": None,
+                "candidates": [], "data_partition_offset": None}
+    seen: set[int] = set()
+    candidates: list[dict] = []
+
+    def inspect(rel: int, fmt: str) -> dict | None:
+        if rel in seen:
+            return None
+        seen.add(rel)
+        if rel < 0 or rel + 4 > me.size:
+            return None
+        abs_off = me.base + rel
+        if data[abs_off:abs_off + 4] != b"$FPT":
+            return None
+        ok, reason, parsed = _validate_fpt(data, me, abs_off)
+        cand = {"offset": abs_off, "rel": rel, "format": fmt,
+                "valid": ok, "reason": reason, "parsed": parsed}
+        candidates.append(cand)
+        return cand
+
+    def result(data_part: int | None) -> dict:
+        valid = next((c for c in candidates if c["valid"]), None)
+        return {"found": bool(candidates), "valid": valid is not None,
+                "candidate": valid, "candidates": candidates,
+                "data_partition_offset": data_part}
+
+    # 1. Legacy layout ($FPT at region start or after 16-byte bypass vector).
+    for rel in (0x0, 0x10):
+        c = inspect(rel, "従来形式")
+        if c and c["valid"]:
+            return result(None)
+
+    # 2. IFWI layout table: data partition offset is stored at +0x10.
+    data_part: int | None = None
+    if me.size >= 0x14:
+        p = struct.unpack_from("<I", data, me.base + 0x10)[0]
+        if 0 < p < me.size:
+            data_part = p
+            for rel in (p, p + 0x10):
+                c = inspect(rel, "IFWIデータパーティション")
+                if c and c["valid"]:
+                    return result(data_part)
+
+    # 3. Generation fallback: scan the whole region on 0x10 boundaries.
+    region = data[me.base:me.end]
+    pos = region.find(b"$FPT")
+    while pos >= 0:
+        if pos % 0x10 == 0:
+            c = inspect(pos, "ME領域走査")
+            if c and c["valid"]:
+                return result(data_part)
+        pos = region.find(b"$FPT", pos + 1)
+    return result(data_part)
+
+
 def check_me(data: bytes, me: bb.Region, findings: list[DeepFinding]) -> dict:
     info: dict = {}
     region = data[me.base:me.end]
-    if bb.ff_ratio(region) == 1.0:
-        return info  # erased already reported by caller
+    if not region:
+        return info
+
+    ff = bb.ff_ratio(region)
+    zero = region.count(0) / len(region)
+    near_empty = ff >= 0.99 or zero >= 0.99
 
     # CSME 12+ layout table / BPDT?
     bpdt_sig = struct.unpack_from("<I", data, me.base)[0] if len(region) >= 4 else 0
@@ -161,6 +285,7 @@ def check_me(data: bytes, me: bb.Region, findings: list[DeepFinding]) -> dict:
         _f(findings, "情報", "ME/CSME", me.base, "CSME 12+形式（BPDT）",
            "Boot Partition構成。$FPTはData側のみを記述する", "")
         info["generation"] = "CSME12+"
+        info["me_status"] = "正常"
         # BPDT entries: type u16, flags u16, offset u32, size u32
         count = struct.unpack_from("<I", data, me.base + 8)[0] \
             if len(region) >= 12 else 0
@@ -177,47 +302,69 @@ def check_me(data: bytes, me: bb.Region, findings: list[DeepFinding]) -> dict:
         info["bpdt_types"] = types
         return info
 
-    fpt = region.find(b"$FPT", 0, 0x1000)
-    if fpt < 0:
-        _f(findings, "重大", "ME/CSME", me.base,
-           "MEパーティションテーブル($FPT)なし",
-           "ME region先頭付近に署名が無い。ME破損か別構成",
-           "版数の合うME regionへの差し替えを検討")
-        return info
-    fpt_abs = me.base + fpt
-    num = struct.unpack_from("<I", data, fpt_abs + 4)[0]
-    hdr_len = data[fpt_abs + 0x0A] or 0x20
-    if not (1 <= num <= 64):
-        _f(findings, "重大", "ME/CSME", fpt_abs, "$FPTのパーティション数が異常",
-           f"NumPartitions={num}", "ME region破損の疑い")
+    loc = find_fpt(data, me)
+    info["fpt_candidates"] = [
+        {"offset": c["offset"], "rel": c["rel"], "format": c["format"],
+         "valid": c["valid"], "reason": c["reason"]}
+        for c in loc["candidates"]
+    ]
+    if not loc["valid"]:
+        if near_empty:
+            info["me_status"] = "重大"
+            _f(findings, "重大", "ME/CSME", me.base,
+               "ME領域がほぼ全てFF/00（$FPTを確認できない）",
+               f"FF率{ff:.1%} / 00率{zero:.1%}",
+               "公式ファイルからこのME regionを補う合成を検討"
+               "（個体情報は保護）")
+            return info
+        if not loc["found"]:
+            info["me_status"] = "未確認"
+            _f(findings, "未確認", "ME/CSME", me.base,
+               "MEパーティションテーブル($FPT)未確認",
+               "ME領域にデータはあるが、$FPT署名が見つからない。"
+               "破損とは判定できない",
+               "ME領域は変更せず、ダンプの読み直しと公式ファイルとの"
+               "構造比較で確認する")
+            return info
+        info["me_status"] = "注意"
+        first = loc["candidates"][0]
+        detail = "; ".join(
+            f"ME+0x{c['rel']:x}（0x{c['offset']:08x}, {c['format']}）: "
+            f"{c['reason']}" for c in loc["candidates"][:4])
+        _f(findings, "注意", "ME/CSME", first["offset"],
+           "$FPTの署名はあるが検証に失敗",
+           detail,
+           "ME領域は変更せず、ダンプの読み直しと公式ファイルとの"
+           "構造比較で確認する")
         return info
 
+    cand = loc["candidate"]
+    parsed = cand["parsed"]
+    fpt_abs = cand["offset"]
+    info["me_status"] = "正常"
+    info["fpt_offset"] = fpt_abs
+    info["fpt_rel_offset"] = cand["rel"]
+    info["fpt_format"] = cand["format"]
+
     partitions: dict[str, tuple[int, int]] = {}
-    bad = []
-    for i in range(num):
-        e = fpt_abs + hdr_len + i * 0x20
-        if e + 0x20 > me.end:
-            bad.append(f"entry{i}: 表がregion外")
-            break
-        name = data[e:e + 4].decode(errors="replace").strip(" \x00")
-        off, size = struct.unpack_from("<II", data, e + 8)
-        flags = struct.unpack_from("<I", data, e + 0x1C)[0]
-        if (flags >> 24) & 0xFF == 0xFF:
-            continue  # invalid/unused entry: skip entirely
-        if size == 0:
-            continue  # placeholder (DLMP/ROMB/ISHC etc.): normal
-        if off + size > me.size:
-            bad.append(f"{name}: {off:#x}+{size:#x} がME region外")
+    for e in parsed["entries"]:
+        name, off, size = e["name"], e["offset"], e["size"]
+        if size in (0, 0xFFFFFFFF) or off == 0xFFFFFFFF:
             continue
         partitions.setdefault(name, (off, size))
     info["partitions"] = sorted(partitions)
-    if bad:
-        _f(findings, "重大", "ME/CSME", fpt_abs,
-           "MEパーティション表に範囲外エントリ", "; ".join(bad),
-           "ME region破損の疑い。クリーンME化を検討")
-    else:
-        _f(findings, "情報", "ME/CSME", fpt_abs, "$FPT正常",
-           "パーティション: " + ", ".join(sorted(partitions)), "")
+    _f(findings, "情報", "ME/CSME", fpt_abs, "$FPT正常",
+       f"検出位置: ME+0x{cand['rel']:x}（0x{fpt_abs:08x}）, "
+       f"形式: {cand['format']} / "
+       "パーティション: " + ", ".join(sorted(partitions)), "")
+
+    # Partition offsets may be relative to the ME region or, in IFWI
+    # layout, to the data partition base.  Try the region base first.
+    data_part = loc.get("data_partition_offset") or 0
+    part_bases = [me.base]
+    if 0 < data_part < me.size:
+        part_bases.append(me.base + data_part)
+    me_end = me.base + me.size
 
     # Version from FTPR (CSME<=11) / RBEP manifest via $CPD.
     version = None
@@ -227,8 +374,16 @@ def check_me(data: bytes, me: bb.Region, findings: list[DeepFinding]) -> dict:
         if part not in partitions:
             continue
         off, size = partitions[part]
-        cpd = _parse_cpd(data, me.base + off, me.base + off + size)
-        if not cpd:
+        cpd = None
+        cpd_base = None
+        for base in part_bases:
+            if size <= 0 or base + off + size > me_end:
+                continue
+            cpd = _parse_cpd(data, base + off, base + off + size)
+            if cpd:
+                cpd_base = base + off
+                break
+        if not cpd or cpd_base is None:
             continue
         _, entries = cpd
         names = [n.lower() for n, _, _, _ in entries]
@@ -240,21 +395,20 @@ def check_me(data: bytes, me: bb.Region, findings: list[DeepFinding]) -> dict:
             for ename, eoff, esize, _ in entries:
                 if ename.lower().endswith(".man"):
                     got = _manifest_version(
-                        data, me.base + off + eoff,
-                        me.base + off + eoff + max(esize, 0x400))
+                        data, cpd_base + eoff,
+                        cpd_base + eoff + max(esize, 0x400))
                     if got:
                         version = got[0]
                         break
             if version is None:
-                got = _manifest_version(data, me.base + off,
-                                        me.base + off + size)
+                got = _manifest_version(data, cpd_base, cpd_base + size)
                 if got:
                     version = got[0]
     if version:
         info["me_version"] = version
         _f(findings, "情報", "ME/CSME", None, "ME版数を検出", version,
            "差し替える場合は同世代・同SKUのMEを使うこと")
-    else:
+    elif partitions:
         _f(findings, "注意", "ME/CSME", me.base, "ME版数を特定できない",
            "FTPR/RBEPマニフェストが読めない",
            "ME Analyzerで版数・SKUを確認してから触ること")
@@ -264,8 +418,17 @@ def check_me(data: bytes, me: bb.Region, findings: list[DeepFinding]) -> dict:
     sku_hint = None
     if "MFS" in partitions:
         off, size = partitions["MFS"]
-        mfs = data[me.base + off:me.base + off + size]
-        if len(mfs) >= 0x10:
+        mfs = None
+        for base in part_bases:
+            if size < 0x10 or base + off + size > me_end:
+                continue
+            chunk = data[base + off:base + off + size]
+            if len(chunk) >= 0x10 and (
+                    struct.unpack_from("<I", chunk, 0)[0] == 0x877855AA
+                    or chunk[:4] == b"MFSB"):
+                mfs = chunk
+                break
+        if mfs is not None:
             sig = struct.unpack_from("<I", mfs, 0)[0]
             if sig == 0x877855AA:
                 dict_byte = mfs[4]
@@ -858,9 +1021,22 @@ def _key_hash_candidates(ks: dict) -> dict[str, bytes]:
     }
 
 
-def check_boot_guard(data: bytes, findings: list[DeepFinding]) -> dict:
+def check_boot_guard(data: bytes, findings: list[DeepFinding],
+                     trust_address_map: bool = True) -> dict:
     info: dict = {}
     if len(data) < 0x100:
+        return info
+    if not trust_address_map:
+        # Without a Flash Descriptor and with a non-chip size, the
+        # physical-address <-> file-offset mapping cannot be established
+        # (e.g. a BIOS update/partial file).  Checking FIT there produces
+        # false "FIT header anomaly" claims.
+        info["fit_skipped"] = True
+        _f(findings, "情報", "Boot Guard", None,
+           "FIT未検査（番地対応を確定できない）",
+           "Descriptorが無く部分ファイルのため、物理番地と"
+           "ファイル位置の対応を確定できない",
+           "フルイメージまたはregion単体で再診断する")
         return info
     fit_ptr = struct.unpack_from("<I", data, len(data) - 0x40)[0]
     fit_off = _phys_to_off(data, fit_ptr) if fit_ptr > 0xFF000000 else -1
