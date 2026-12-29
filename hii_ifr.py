@@ -1512,6 +1512,52 @@ def _parse_hii_package_list(blob: bytes, off: int,
         patchable=bool(leaf is not None and leaf.patchable))
 
 
+def _standalone_packages(blob: bytes,
+                         leaf: SectionNode | None) -> list[HiiPackageList]:
+    """Phoenix-style layout: HII packages stored standalone in the PE
+    image (no package-list header; the driver registers them by GUID
+    from code).  Pair every forms package with the string packages in
+    the same blob."""
+    n = len(blob)
+    forms: list[PackageRef] = []
+    strings: list[PackageRef] = []
+    off = 0
+    while off + 4 <= n:
+        word = _u32(blob, off)
+        plen = word & 0xFFFFFF
+        ptype = (word >> 24) & 0xFF
+        if 0x20 < plen <= n - off:
+            if ptype == HII_PKG_FORMS and off + 8 <= n and \
+                    blob[off + 4] == OP_FORM_SET and \
+                    0x10 <= blob[off + 5] <= plen:
+                forms.append(PackageRef(off, plen, ptype))
+                off += plen
+                continue
+            if ptype == HII_PKG_STRINGS and plen > 0x40:
+                hdr = _u32(blob, off + 4)
+                info = _u32(blob, off + 8)
+                lang = blob[off + 0x2E:off + 0x36]
+                if hdr == info and 0x2C <= hdr <= 0x40 and \
+                        lang[:2].isalpha() and b"-" in lang:
+                    strings.append(PackageRef(off, plen, ptype))
+                    off += plen
+                    continue
+        off += 1
+    out: list[HiiPackageList] = []
+    for form_pkg in forms:
+        guid = None
+        # FormSet GUID sits after opcode/length/flags in the IFR.
+        gpos = form_pkg.offset + 4 + 3
+        if gpos + 16 <= n:
+            guid = _uuid(blob[gpos:gpos + 16])
+        out.append(HiiPackageList(
+            leaf=leaf, blob=blob, list_offset=form_pkg.offset,
+            list_length=form_pkg.length, guid=guid,
+            packages=[form_pkg] + strings,
+            patchable=bool(leaf is not None and leaf.patchable)))
+    return out
+
+
 def find_hii_package_lists(blob: bytes, leaf: SectionNode | None
                            ) -> list[HiiPackageList]:
     out: list[HiiPackageList] = []
@@ -1529,6 +1575,8 @@ def find_hii_package_lists(blob: bytes, leaf: SectionNode | None
                 off += max(plist.list_length, 1)
                 continue
         off += 1
+    if not out:
+        out = _standalone_packages(blob, leaf)
     return out
 
 
@@ -1611,6 +1659,8 @@ def _scan_hii_main(image: bytes) -> HiiScan:
             # packages first so forms can resolve IDs.
             plists: list[HiiPackageList] = []
             for leaf in ffs.leaves():
+                if leaf.leaf_kind == "fv_image":
+                    continue  # inner FV modules are scanned themselves
                 payload = leaf.payload()
                 if not payload:
                     continue
@@ -1720,7 +1770,8 @@ def _docs_from_plists(ffs: FfsFile, plists: list[HiiPackageList],
                     doc.formsets.append(_parse_formset(fs_node))
                 except (ValueError, struct.error) as e:
                     doc.errors.append(f"FormSet解析失敗: {e}")
-            if doc.formsets:
+            if doc.formsets and any(fs.forms or fs.questions
+                                    for fs in doc.formsets):
                 for fs in doc.formsets:
                     referenced = {fid for fid, fsguid in fs.refs
                                   if fid is not None

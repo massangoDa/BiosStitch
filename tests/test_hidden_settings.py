@@ -940,3 +940,20 @@ def test_lzma_no_end_marker_header_size():
     comp[5:13] = len(raw).to_bytes(8, "little")
     out, _ = hii_ifr._lzma_detect(bytes(comp), None)
     assert out == raw
+
+
+def test_standalone_hii_packages_phoenix_style():
+    # Phoenix layout: string/forms packages standalone in a PE image,
+    # no package-list header.
+    inner = standard_builder().build()
+    scan = hii_ifr.scan_hii(inner)
+    plist = scan.docs[0].package_list
+    blob = b""
+    for pkg in plist.packages:
+        if pkg.type in (hii_ifr.HII_PKG_FORMS, hii_ifr.HII_PKG_STRINGS):
+            blob += plist.blob[pkg.offset:pkg.offset + pkg.length]
+    plists = hii_ifr.find_hii_package_lists(b"MZ" + b"\x00" * 100 + blob,
+                                            None)
+    assert plists
+    assert any(p.type == hii_ifr.HII_PKG_FORMS
+               for pl in plists for p in pl.packages)
