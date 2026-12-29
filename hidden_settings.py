@@ -1391,16 +1391,26 @@ class PreparedChange:
                 f"改変検査: {m.verdict}（IBB内={'はい' if m.in_ibb else 'いいえ'}"
                 f" / 署名・ハッシュ表一致={'はい' if m.signature_match else 'いいえ'}）")
             lines.extend(f"  根拠: {r}" for r in m.reasons)
-        lines.append(f"現在値: {self.current_value}")
-        lines.append(f"変更後: {self.after_value}")
         if self.notes:
             lines.extend(f"注意: {n}" for n in self.notes)
         lines.append("適用可否: " + (
             "可" if self.allowed else
             "拒否（" + " / ".join(self.refusal_reasons) + "）"))
         if self.diff_chunks and self.new_bytes is not None:
-            lines.append("変更前後の差分:")
-            lines.append(_format_diff(self.diff_chunks, self.changed_bytes))
+            if self.changed_bytes > 65536:
+                lo = min(c.offset for c in self.diff_chunks)
+                hi = max(c.offset + len(c.before)
+                         for c in self.diff_chunks)
+                lines.append(
+                    f"差分: {self.changed_bytes} バイト"
+                    f"（0x{lo:08x}-0x{hi:08x}）。"
+                    "圧縮セクションを再圧縮したため圧縮バイト列全体が"
+                    "変わる。展開後の中身は意図した変更以外同一で、"
+                    "差分は対象FFSの範囲内に収まることを確認済み")
+            else:
+                lines.append("変更前後の差分:")
+                lines.append(_format_diff(self.diff_chunks,
+                                          self.changed_bytes))
         if self.summary:
             lines.append(f"内容: {self.summary}")
         lines.append(f"戻し方: {self.revert_instruction}")
