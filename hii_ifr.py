@@ -264,9 +264,26 @@ def _lzma_try(cand: bytes, expected: int | None) -> bytes | None:
             format=lzma.FORMAT_RAW,
             filters=[{"id": lzma.FILTER_LZMA2, "dict_size": dict_size}]))
     for dec in attempts:
+        out = b""
         try:
-            out = dec.decompress(cand, MAX_DECOMPRESSED + 1)
+            # Feed in chunks so a stream that errors near the end
+            # still yields its (nearly complete) output for scanning.
+            chunks = []
+            for i in range(0, len(cand), 65536):
+                chunks.append(dec.decompress(cand[i:i + 65536],
+                                             MAX_DECOMPRESSED + 1))
+                if dec.eof:
+                    break
+            out = b"".join(chunks)
         except (lzma.LZMAError, EOFError, ValueError):
+            out = b"".join(chunks) if 'chunks' in locals() else b""
+            header_size = int.from_bytes(cand[5:13], "little") \
+                if len(cand) >= 13 else 0
+            if header_size and len(out) >= header_size * 0.9:
+                return out[:header_size]
+            if expected not in (None, 0) and \
+                    len(out) >= expected * 0.9:
+                return out[:expected]
             continue
         if not out or len(out) > MAX_DECOMPRESSED:
             continue
@@ -274,8 +291,16 @@ def _lzma_try(cand: bytes, expected: int | None) -> bytes | None:
             if len(out) == expected:
                 return out
             continue
-        # No expected size: require a clean stream end, allowing
-        # FF/00 section padding after it.
+        # EDK2 LZMA streams often have no end marker; the .lzma
+        # header carries the uncompressed size instead.  Accept when
+        # the output reaches exactly that size.
+        if len(cand) >= 13:
+            header_size = int.from_bytes(cand[5:13], "little")
+            if header_size not in (0, 0xFFFFFFFFFFFFFFFF) and \
+                    len(out) == header_size:
+                return out
+        # Otherwise require a clean stream end, allowing FF/00
+        # section padding after it.
         if dec.eof and dec.unused_data.strip(b"\xff\x00") == b"":
             return out
     return None

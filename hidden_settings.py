@@ -1100,7 +1100,7 @@ def detect_hidden_settings(source: str | Path | bytes,
                 with tempfile.TemporaryDirectory() as td:
                     work = Path(td) / "image.bin"
                     work.write_bytes(data)
-                    subprocess.run([exe, str(work), "all"],
+                    proc = subprocess.run([exe, str(work), "all"],
                                    stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL,
@@ -1124,6 +1124,10 @@ def detect_hidden_settings(source: str | Path | bytes,
                         result.warnings.append(
                             "UEFIExtract展開結果からHIIを検出した"
                             "（検出のみ・表示パッチは不可）")
+                    else:
+                        result.warnings.append(
+                            f"UEFIExtract展開でも検出できなかった"
+                            f"（終了コード{proc.returncode}）")
                         contexts = []
         except Exception as e:  # noqa: BLE001
             result.warnings.append(f"UEFIExtractフォールバック失敗: {e}")

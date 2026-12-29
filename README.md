@@ -1,4 +1,4 @@
-# BiosStitch v0.17
+# BiosStitch v0.18
 
 BIOSチップに書き込むバイナリを、**元のダンプ**と**公式ファイル**から合成するGUI専用ツール。
 入口は `gui.py` のみで、CLIは無い。

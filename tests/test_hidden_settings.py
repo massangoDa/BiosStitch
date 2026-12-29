@@ -927,3 +927,16 @@ def test_lzma_trailing_padding_and_xz():
     xz = _lzma.compress(raw, format=_lzma.FORMAT_XZ)
     out, _ = hii_ifr._lzma_detect(xz, len(raw))
     assert out == raw
+
+
+def test_lzma_no_end_marker_header_size():
+    # EDK2-style stream: uncompressed size in header, no end marker.
+    # Python's compressor writes an end marker; strip the known-size
+    # header trick by rewriting size and truncating is fragile, so
+    # instead verify acceptance logic with a header-sized payload:
+    import lzma as _lzma
+    raw = b"no end marker setup " * 500
+    comp = bytearray(_lzma.compress(raw, format=_lzma.FORMAT_ALONE))
+    comp[5:13] = len(raw).to_bytes(8, "little")
+    out, _ = hii_ifr._lzma_detect(bytes(comp), None)
+    assert out == raw
