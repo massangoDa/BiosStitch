@@ -509,6 +509,260 @@ def efi_decompress(data: bytes, version: int = 2,
 
 
 
+# ------------------------------------------------- EFI/Tiano compression
+# Encoder for the format above: greedy+lazy LZ77 (hash chains) and
+# canonical Huffman with length-limited codes.  Validated by
+# round-tripping through efi_decompress; callers must verify the
+# result fits the original section before using it.
+
+import heapq as _heapq
+
+
+class _BitWriter:
+    def __init__(self):
+        self.out = bytearray()
+        self.buf = 0
+        self.cnt = 0
+
+    def put(self, val: int, n: int) -> None:
+        self.buf = (self.buf << n) | val
+        self.cnt += n
+        while self.cnt >= 8:
+            self.cnt -= 8
+            self.out.append((self.buf >> self.cnt) & 0xFF)
+        self.buf &= (1 << self.cnt) - 1
+
+    def finish(self) -> bytes:
+        if self.cnt:
+            self.out.append((self.buf << (8 - self.cnt)) & 0xFF)
+        return bytes(self.out)
+
+
+def _huff_lengths(freq: list[int], maxlen: int = 16) -> list[int]:
+    syms = [s for s, f in enumerate(freq) if f]
+    lengths = [0] * len(freq)
+    if not syms:
+        return lengths
+    if len(syms) == 1:
+        lengths[syms[0]] = 1
+        return lengths
+    heap = [[freq[s], s, [s]] for s in syms]
+    _heapq.heapify(heap)
+    depth = {s: 0 for s in syms}
+    while len(heap) > 1:
+        a = _heapq.heappop(heap)
+        b = _heapq.heappop(heap)
+        for s in a[2] + b[2]:
+            depth[s] += 1
+        _heapq.heappush(heap, [a[0] + b[0], min(a[1], b[1]), a[2] + b[2]])
+    for s in syms:
+        lengths[s] = min(depth[s], maxlen)
+    while sum(2.0 ** -l for l in lengths if l) > 1.0:
+        cand = max((s for s in syms if lengths[s] < maxlen),
+                   key=lambda s: (lengths[s], -freq[s]))
+        lengths[cand] += 1
+    return lengths
+
+
+def _huff_codes(lengths: list[int]) -> dict[int, tuple[int, int]]:
+    out: dict[int, tuple[int, int]] = {}
+    code = 0
+    for ln in range(1, 17):
+        for s, l in enumerate(lengths):
+            if l == ln:
+                out[s] = (code, ln)
+                code += 1
+        code <<= 1
+    return out
+
+
+def _write_pt_len(bw: _BitWriter, lengths: list[int], nbit: int,
+                  special: int) -> None:
+    nz = [i for i, l in enumerate(lengths) if l]
+    if len(nz) <= 1:
+        bw.put(0, nbit)
+        bw.put(nz[0] if nz else 0, nbit)
+        return
+    number = nz[-1] + 1
+    bw.put(number, nbit)
+    i = 0
+    while i < number:
+        l = lengths[i]
+        if l < 7:
+            bw.put(l, 3)
+        else:
+            bw.put(7, 3)
+            for _ in range(l - 7):
+                bw.put(1, 1)
+            bw.put(0, 1)
+        i += 1
+        if i == special:
+            zeros = 0
+            while i + zeros < number and lengths[i + zeros] == 0 \
+                    and zeros < 3:
+                zeros += 1
+            bw.put(zeros, 2)
+            i += zeros
+
+
+def _c_len_sequence(lengths: list[int]) -> list[tuple[int, int, int]]:
+    seq: list[tuple[int, int, int]] = []
+    i = 0
+    while i < len(lengths):
+        if lengths[i] == 0:
+            j = i
+            while j < len(lengths) and lengths[j] == 0:
+                j += 1
+            run = j - i
+            while run > 0:
+                if run >= 20:
+                    take = min(run, 20 + 511)
+                    seq.append((2, take - 20, 9))
+                    run -= take
+                elif run >= 3:
+                    take = min(run, 3 + 15)
+                    seq.append((1, take - 3, 4))
+                    run -= take
+                else:
+                    seq.append((0, 0, 0))
+                    run -= 1
+            i = j
+        else:
+            seq.append((lengths[i] + 2, 0, 0))
+            i += 1
+    return seq
+
+
+def _efi_tokens(data: bytes) -> list[tuple[int, int]]:
+    toks: list[tuple[int, int]] = []
+    table: dict[bytes, list[int]] = {}
+    n = len(data)
+
+    def find(i: int) -> tuple[int, int]:
+        best_len = 0
+        best_dist = 0
+        if i + 3 > n:
+            return 0, 0
+        for cand in reversed(table.get(data[i:i + 3], [])[-16:]):
+            dist = i - cand
+            if dist > 1 << 22:
+                continue
+            maxlen = min(256, n - i)
+            lo, hi = 3, maxlen
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if data[cand:cand + mid] == data[i:i + mid]:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo > best_len:
+                best_len, best_dist = lo, dist
+                if lo >= 256:
+                    break
+        return best_len, best_dist
+
+    def insert(i: int) -> None:
+        if i + 3 <= n:
+            table.setdefault(data[i:i + 3], []).append(i)
+
+    i = 0
+    while i < n:
+        length, dist = find(i)
+        if length >= 3 and i + 1 < n:
+            insert(i)
+            l2, _d2 = find(i + 1)
+            if l2 > length + 1:
+                toks.append((data[i], 0))
+                i += 1
+                continue
+        if length >= 3:
+            toks.append((256 + length - 3, dist))
+            for j in range(i, i + length):
+                insert(j)
+            i += length
+        else:
+            toks.append((data[i], 0))
+            insert(i)
+            i += 1
+    return toks
+
+
+def _pos_sym(dist: int) -> tuple[int, int, int]:
+    if dist <= 2:
+        return dist - 1, 0, 0
+    s = (dist - 1).bit_length()
+    return s, dist - 1 - (1 << (s - 1)), s - 1
+
+
+def efi_compress(data: bytes, version: int = 2) -> bytes:
+    """Compress with EFI-standard (1) or Tiano (2) format."""
+    pbit = 4 if version == 1 else 5
+    toks = _efi_tokens(data)
+    bw = _BitWriter()
+    for start in range(0, len(toks), 65535):
+        block = toks[start:start + 65535]
+        bw.put(len(block), 16)
+        cfreq = [0] * _EFI_NC
+        pfreq = [0] * _EFI_MAXNP
+        for sym, dist in block:
+            cfreq[sym] += 1
+            if dist:
+                pfreq[_pos_sym(dist)[0]] += 1
+        clen = _huff_lengths(cfreq)
+        plen = _huff_lengths(pfreq)
+        seq = _c_len_sequence(clen)
+        ptfreq = [0] * _EFI_NT
+        for s, _e, _nb in seq:
+            ptfreq[s] += 1
+        ptlen = _huff_lengths(ptfreq)
+        _write_pt_len(bw, ptlen, 5, 3)
+        nz = [i for i, l in enumerate(clen) if l]
+        if len(nz) <= 1:
+            bw.put(0, 9)
+            bw.put(nz[0] if nz else 0, 9)
+        else:
+            idx = 0
+            last = 0
+            for s, extra, _nb in seq:
+                idx += (1 if s == 0 else 3 + extra if s == 1
+                        else 20 + extra if s == 2 else 1)
+                if s > 2:
+                    last = idx
+            bw.put(last, 9)
+            ptcodes = _huff_codes(ptlen)
+            pt_single = sum(1 for l in ptlen if l) <= 1
+            idx = 0
+            for s, extra, nb in seq:
+                if idx >= last:
+                    break
+                if not pt_single:
+                    code, ln = ptcodes[s]
+                    bw.put(code, ln)
+                if nb:
+                    bw.put(extra, nb)
+                idx += (1 if s == 0 else 3 + extra if s == 1
+                        else 20 + extra if s == 2 else 1)
+        _write_pt_len(bw, plen, pbit, -1)
+        ccodes = _huff_codes(clen)
+        pcodes = _huff_codes(plen)
+        c_single = sum(1 for l in clen if l) <= 1
+        p_single = sum(1 for l in plen if l) <= 1
+        for sym, dist in block:
+            if not c_single:
+                code, ln = ccodes[sym]
+                bw.put(code, ln)
+            if dist:
+                s, extra, nb = _pos_sym(dist)
+                if not p_single:
+                    code, ln = pcodes[s]
+                    bw.put(code, ln)
+                if nb:
+                    bw.put(extra, nb)
+    body = bw.finish()
+    return struct.pack("<II", len(body), len(data)) + body
+
+
+
 # --------------------------------------------------------------- sections
 
 @dataclass
@@ -726,11 +980,11 @@ def _parse_section_body(node: SectionNode, buf: bytes, pos: int, size: int,
     elif stype == 0x15:
         node.leaf_kind, node.payload_rel = "ui", hdr
     elif stype == 0x10:
-        node.leaf_kind, node.payload_rel = "pe32", hdr
+        node.leaf_kind, node.payload_rel, node.patchable = "pe32", hdr, True
     elif stype == 0x12:
         node.leaf_kind, node.payload_rel = "te", hdr
     elif stype == 0x17:
-        node.leaf_kind, node.payload_rel = "fv_image", hdr
+        node.leaf_kind, node.payload_rel, node.patchable = "fv_image", hdr, True
     else:
         node.leaf_kind, node.payload_rel = "other", hdr
     if node.payload_rel > size:
@@ -755,6 +1009,7 @@ class HiiPackageList:
     guid: str | None
     packages: list[PackageRef] = field(default_factory=list)
     patchable: bool = False
+    standalone: bool = False
 
     @property
     def strings_maps(self) -> dict[str, dict[int, str]]:
@@ -873,6 +1128,11 @@ class FormSetDoc:
     formsets: list[FormSetDef] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     root: IfrNode | None = None
+    # Nested-FV container: outer FFS file + fv_image leaf whose
+    # payload is the inner FV image this module lives in.
+    container_ffs: "FfsFile | None" = None
+    container_leaf: SectionNode | None = None
+    container_image: bytes | None = None
 
 
 @dataclass
@@ -1554,7 +1814,8 @@ def _standalone_packages(blob: bytes,
             leaf=leaf, blob=blob, list_offset=form_pkg.offset,
             list_length=form_pkg.length, guid=guid,
             packages=[form_pkg] + strings,
-            patchable=bool(leaf is not None and leaf.patchable)))
+            patchable=bool(leaf is not None and leaf.patchable),
+            standalone=True))
     return out
 
 
@@ -1628,7 +1889,7 @@ def parse_ffs(data: bytes, fv: bb.Fv, pos: int, size: int,
     return ffs
 
 
-def _scan_hii_main(image: bytes) -> HiiScan:
+def _scan_hii_main(image: bytes, depth: int = 0) -> HiiScan:
     """Find every HII forms package in `image` and parse it.
 
     `run_uefiextract` is accepted for API compatibility; the built-in
@@ -1655,6 +1916,26 @@ def _scan_hii_main(image: bytes) -> HiiScan:
             if ffs is None:
                 continue
             scan.files.append(ffs)
+            # Recurse into a nested FV that only exists after
+            # decompression (its modules are not in the outer image).
+            if depth < 3:
+                stack = list(ffs.sections)
+                while stack:
+                    node = stack.pop()
+                    stack.extend(node.children)
+                    if node.leaf_kind != "fv_image" or node.data is image:
+                        continue
+                    payload = node.payload()
+                    if not payload or b"_FVH" not in payload:
+                        continue
+                    sub = _scan_hii_main(payload, depth + 1)
+                    for doc in sub.docs:
+                        doc.container_ffs = ffs
+                        doc.container_leaf = node
+                        doc.container_image = payload
+                        scan.docs.append(doc)
+                    scan.files.extend(sub.files)
+                    scan.warnings.extend(sub.warnings)
             # Collect package lists in this module and parse all string
             # packages first so forms can resolve IDs.
             plists: list[HiiPackageList] = []
@@ -1910,11 +2191,13 @@ def rebuild_ffs(image: bytes, ffs: FfsFile,
     def serialize_stream(nodes: list[SectionNode]) -> tuple[bytes, bool]:
         out = bytearray()
         changed = False
-        for child in nodes:
+        for idx, child in enumerate(nodes):
             raw, ch = serialize_node(child)
             changed = changed or ch
             out += raw
             pad_len = (-len(raw)) % 4
+            if idx == len(nodes) - 1 and not child.pad:
+                pad_len = 0  # original stream had no trailing pad
             if not ch and len(child.pad) == pad_len:
                 out += child.pad
             elif pad_len:
@@ -1955,6 +2238,11 @@ def rebuild_ffs(image: bytes, ffs: FfsFile,
             ctype = node.comp_type
             if ctype == 0:
                 payload = stream
+            elif ctype == 1:
+                payload = efi_compress(stream, version=1)
+                if efi_decompress(payload, version=1) != stream:
+                    raise SectionRebuildError(
+                        "EFI標準圧縮の再圧縮検証に失敗した")
             elif ctype == 2:
                 payload = _recompress(stream, node.lzma_prefix4)
             else:
@@ -1979,10 +2267,13 @@ def rebuild_ffs(image: bytes, ffs: FfsFile,
                 raise SectionRebuildError("GUIDセクションのpayload位置が不明")
             h = node.header_len
             if node.guid == TIANO_GUID:
-                raise SectionRebuildError(
-                    "Tiano圧縮セクションは再圧縮できないため、"
-                    "このモジュールへの表示パッチは行わない")
-            if node.guid == LZMA_GUID:
+                payload = efi_compress(stream, version=2)
+                if efi_decompress(payload, version=2) != stream:
+                    raise SectionRebuildError(
+                        "Tiano再圧縮の検証に失敗した")
+                prefix = bytearray(node.raw()[:payload_rel])
+                body = payload
+            elif node.guid == LZMA_GUID:
                 payload = _recompress(stream, node.lzma_prefix4)
                 prefix = bytearray(node.raw()[:payload_rel])
                 body = payload

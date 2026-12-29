@@ -1478,7 +1478,9 @@ def prepare_show(data: bytes, item: SettingItem,
         prepared.refusal_reasons.extend(reasons)
         return prepared
     ffs = ctx.doc.ffs
-    check = inspect_modification(data, ffs.offset, ffs.size, ffs.guid)
+    outer_ffs = ctx.doc.container_ffs or ffs
+    check = inspect_modification(data, outer_ffs.offset, outer_ffs.size,
+                                 outer_ffs.guid)
     prepared.modification = check
     if check.verdict == "禁止":
         reasons.extend(f"改変禁止: {r}" for r in check.reasons)
@@ -1509,8 +1511,12 @@ def prepare_show(data: bytes, item: SettingItem,
                 return prepared
     if leaf is None or not ctx.doc.package_list.patchable:
         prepared.refusal_reasons.append(
-            "対象のHIIパッケージが書き換え可能なセクション内にない"
-            "（PE32埋め込み等）")
+            "対象のHIIパッケージが書き換え可能なセクション内にない")
+        return prepared
+    if hide and leaf.leaf_kind == "pe32":
+        prepared.refusal_reasons.append(
+            "PE32埋め込み項目はサイズを変える非表示化ができない"
+            "（表示する操作のみ同サイズで可能）")
         return prepared
     # Evaluate hiding conditions again and collect expression edits.
     hiding = [c for c in ctx.raw.conditions
@@ -1540,8 +1546,33 @@ def prepare_show(data: bytes, item: SettingItem,
     else:
         for cond, ev in zip(hiding, evals):
             if ev.truth in ("true", "runtime"):
-                edits.append((cond.expr_start, cond.expr_end,
-                              bytes([hii_ifr.OP_FALSE, 0x02])))
+                if leaf.leaf_kind == "pe32":
+                    # Same-size in-place False: False, then Dup/And
+                    # pairs (False & False = False) fill the rest.
+                    length = cond.expr_end - cond.expr_start
+                    if length < 2 or length % 2:
+                        prepared.refusal_reasons.append(
+                            "条件式を同サイズで置き換えられない")
+                        return prepared
+                    rep_bytes = bytes([hii_ifr.OP_FALSE, 0x02])
+                    rest = length - 2
+                    if rest % 4 == 2:
+                        if rest < 4:
+                            prepared.refusal_reasons.append(
+                                "条件式を同サイズで置き換えられない")
+                            return prepared
+                        rep_bytes += bytes([hii_ifr.OP_NOT, 0x02,
+                                            hii_ifr.OP_NOT, 0x02])
+                        rest -= 4
+                    while rest:
+                        rep_bytes += bytes([0x57, 0x02,
+                                            hii_ifr.OP_AND, 0x02])
+                        rest -= 4
+                    edits.append((cond.expr_start, cond.expr_end,
+                                  rep_bytes))
+                else:
+                    edits.append((cond.expr_start, cond.expr_end,
+                                  bytes([hii_ifr.OP_FALSE, 0x02])))
                 patched_kinds.append(f"{cond.kind}({ev.text})")
     # Unreachable form: add a Ref entry to a reachable root form in the
     # same FormSet (menu reference patch), keeping the change one item.
@@ -1616,11 +1647,23 @@ def prepare_show(data: bytes, item: SettingItem,
         + bytes(new_forms)
         + blob[pkg.offset + pkg.length:list_end])
     new_list = bytearray(new_list)
-    struct.pack_into("<I", new_list, 16, len(new_list))
+    if not plist.standalone:
+        struct.pack_into("<I", new_list, 16, len(new_list))
     new_blob = blob[:list_start] + bytes(new_list) + blob[list_end:]
+    if leaf.leaf_kind == "pe32" and len(new_blob) != len(blob):
+        prepared.refusal_reasons.append(
+            "PE32埋め込み項目は同サイズでしか書き換えられない")
+        return prepared
     try:
-        new_image = hii_ifr.rebuild_ffs(
-            data, ffs, {id(leaf): bytes(new_blob)})
+        if ctx.doc.container_ffs is not None:
+            inner = hii_ifr.rebuild_ffs(
+                ctx.doc.container_image, ffs, {id(leaf): bytes(new_blob)})
+            new_image = hii_ifr.rebuild_ffs(
+                data, ctx.doc.container_ffs,
+                {id(ctx.doc.container_leaf): inner})
+        else:
+            new_image = hii_ifr.rebuild_ffs(
+                data, ffs, {id(leaf): bytes(new_blob)})
     except hii_ifr.SectionRebuildError as e:
         prepared.refusal_reasons.append(str(e))
         return prepared
@@ -1632,14 +1675,17 @@ def prepare_show(data: bytes, item: SettingItem,
     # Validate diff confinement / checksum / re-extraction.
     chunks, changed = diff_bytes(data, new_image)
     bad_diffs = [c.offset for c in chunks
-                 if not (ffs.offset <= c.offset
-                         and c.offset + len(c.before) <= ffs.offset + ffs.size)]
+                 if not (outer_ffs.offset <= c.offset
+                         and c.offset + len(c.before)
+                         <= outer_ffs.offset + outer_ffs.size)]
     if bad_diffs:
         prepared.refusal_reasons.append(
-            f"意図した番地（FFS 0x{ffs.offset:x}-0x{ffs.offset + ffs.size:x}）"
+            f"意図した番地（FFS 0x{outer_ffs.offset:x}-"
+            f"0x{outer_ffs.offset + outer_ffs.size:x}）"
             f"以外に差分がある: 0x{bad_diffs[0]:x}")
         return prepared
-    ok, msg = hii_ifr.ffs_checksums_valid(new_image, ffs.offset, ffs.size)
+    ok, msg = hii_ifr.ffs_checksums_valid(
+        new_image, outer_ffs.offset, outer_ffs.size)
     if not ok:
         prepared.refusal_reasons.append(f"FFSチェックサム検証に失敗: {msg}")
         return prepared
@@ -1659,8 +1705,9 @@ def prepare_show(data: bytes, item: SettingItem,
     prepared.changed_bytes = changed
     prepared.after_sha256 = _sha256(new_image)
     prepared.new_bytes = new_image
-    prepared.original_slice_offset = ffs.offset
-    prepared.original_slice = data[ffs.offset:ffs.offset + ffs.size]
+    prepared.original_slice_offset = outer_ffs.offset
+    prepared.original_slice = data[outer_ffs.offset:
+                                   outer_ffs.offset + outer_ffs.size]
     prepared.revert_instruction = _default_revert_instruction(prepared.before_sha256)
     prepared.allowed = True
     prepared.refusal_reasons = []

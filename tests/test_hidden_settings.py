@@ -957,3 +957,12 @@ def test_standalone_hii_packages_phoenix_style():
     assert plists
     assert any(p.type == hii_ifr.HII_PKG_FORMS
                for pl in plists for p in pl.packages)
+
+
+def test_efi_tiano_compress_roundtrip():
+    import os
+    for raw in (b"A" * 10000, bytes(range(256)) * 100,
+                b"hello world " * 1000, os.urandom(5000)):
+        for version in (1, 2):
+            comp = hii_ifr.efi_compress(raw, version)
+            assert hii_ifr.efi_decompress(comp, version) == raw
