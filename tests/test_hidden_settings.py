@@ -420,7 +420,8 @@ def test_conditions_constant_fold_and_nested():
     b.end_formset()
     _, items = items_by_prompt(b.build())
     assert items["And False Visible"].display_state == hs.DISPLAY_VISIBLE
-    assert items["Or True Hidden"].display_state == hs.DISPLAY_ALWAYS_HIDDEN
+    # GrayOutIf true = visible but inoperable, not hidden.
+    assert items["Or True Hidden"].display_state == hs.DISPLAY_DISABLED
     assert items["Not True Visible"].display_state == hs.DISPLAY_VISIBLE
     assert items["Runtime And True"].display_state == hs.DISPLAY_CONDITIONAL_HIDDEN
 
@@ -760,3 +761,85 @@ def test_recompression_too_large_is_refused(monkeypatch):
     prepared = hs.prepare_show(data, item)
     assert not prepared.allowed
     assert any("収まらない" in r for r in prepared.refusal_reasons)
+
+
+# ------------------------------------------------- continuation fixes
+
+def test_efi_tiano_decompress_reference_vectors():
+    # Produced by the EDK2 reference compressor for b"A" * 720.
+    tiano = bytes.fromhex("0e000000d0020000000428044bfc16ebb60e40046000")
+    efi = bytes.fromhex("0e000000d0020000000428044bfc16ebb60e40118000")
+    assert hii_ifr.efi_decompress(tiano, version=2) == b"A" * 720
+    assert hii_ifr.efi_decompress(efi, version=1) == b"A" * 720
+    assert hii_ifr.efi_decompress(tiano, version=2, expected=721) is None
+    assert hii_ifr.efi_decompress(b"\x00" * 16, version=2) is None
+
+
+def test_grayout_is_disabled_not_hidden():
+    b = HiiBuilder()
+    b.start_formset()
+    b.start_form(1, "Advanced")
+    b.checkbox("Grayed USB Option", "Controls USB option", 1, 0,
+               conditions=[("GrayOutIf", ("true",))])
+    b.checkbox("Conditionally Disabled PCIe", "Controls PCIe option", 2, 1,
+               conditions=[("DisableIf", ("eq", 9, 1))])
+    b.end_form()
+    b.end_formset()
+    _res, items = items_by_prompt(b.build())
+    assert items["Grayed USB Option"].display_state == hs.DISPLAY_DISABLED
+    assert items["Conditionally Disabled PCIe"].display_state == \
+        hs.DISPLAY_CONDITIONAL_DISABLED
+
+
+def test_backups_must_be_distinct_and_not_base(tmp_path):
+    data = standard_builder().build()
+    _res, items = items_by_prompt(data)
+    item = items["Conditional USB Debug"]
+    prep = hs.prepare_show(data, item)
+    assert prep.allowed, prep.refusal_reasons
+    base = tmp_path / "base.bin"
+    base.write_bytes(data)
+    backup = tmp_path / "backup1.bin"
+    backup.write_bytes(data)
+    reasons = hs.check_apply_conditions(
+        prep, backup_paths=[backup, backup],
+        dump_from_working_state=True, spi_recovery_confirmed=True,
+        diff_confirmed=True, base_path=base)
+    assert any("同じファイル" in r for r in reasons)
+    reasons = hs.check_apply_conditions(
+        prep, backup_paths=[base, backup],
+        dump_from_working_state=True, spi_recovery_confirmed=True,
+        diff_confirmed=True, base_path=base)
+    assert any("ベースイメージ自身" in r for r in reasons)
+
+
+def test_apply_and_revert_never_overwrite(tmp_path):
+    data = standard_builder().build()
+    _res, items = items_by_prompt(data)
+    prep = hs.prepare_show(data, items["Conditional USB Debug"])
+    assert prep.allowed, prep.refusal_reasons
+    base = tmp_path / "base.bin"; base.write_bytes(data)
+    b1 = tmp_path / "b1.bin"; b1.write_bytes(data)
+    b2 = tmp_path / "b2.bin"; b2.write_bytes(data)
+    out = tmp_path / "out.bin"; out.write_bytes(b"existing")
+    with pytest.raises(hs.ApplicationRefused):
+        hs.apply_change(prep, base, out, backup_paths=[b1, b2],
+                        dump_from_working_state=True,
+                        spi_recovery_confirmed=True, diff_confirmed=True)
+    assert out.read_bytes() == b"existing"
+    out2 = tmp_path / "out2.bin"
+    rec = hs.apply_change(prep, base, out2, backup_paths=[b1, b2],
+                          dump_from_working_state=True,
+                          spi_recovery_confirmed=True, diff_confirmed=True)
+    rev = tmp_path / "rev.bin"; rev.write_bytes(b"existing")
+    with pytest.raises(hs.ApplicationRefused):
+        hs.revert_change(rec.record_path, rev)
+    assert rev.read_bytes() == b"existing"
+
+
+def test_boot_guard_marker_without_ibb_is_unknown():
+    data = bytearray(standard_builder().build())
+    data[0x30000:0x30008] = b"__ACBP__"
+    check = hs.inspect_modification(bytes(data), 0x1000, 0x100, MODULE_GUID)
+    assert check.verdict == "不明"
+    assert check.unknown_integrity

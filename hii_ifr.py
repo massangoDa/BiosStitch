@@ -4,8 +4,11 @@
 This is the pure-Python equivalent of the extraction part of UEFIExtract
 plus an IFRExtractor-style IFR reader.  It does not depend on a model or
 on fixed machine addresses/GUIDs: every FFS file in every firmware volume
-is decompressed (uncompressed / LZMA sections, CRC32 and GUID-defined
-sections) and scanned for HII package lists (forms + strings).
+is decompressed (uncompressed / LZMA / EFI-standard / Tiano sections,
+CRC32 and GUID-defined sections) and scanned for HII package lists
+(forms + strings).  Tiano/EFI-standard sections are decompressed for
+detection only; rebuilding (show patch) through them is refused
+because this module does not recompress that format.
 
 The module is deliberately read-only except for `rebuild_ffs`, which
 rewrites exactly one FFS file in place (same file offset and size) after
@@ -261,6 +264,186 @@ def _lzma_detect(payload: bytes, expected: int | None = None
     return None, False
 
 
+# ------------------------------------------------- EFI/Tiano decompression
+# Pure-Python port of the UEFI specification compression algorithm
+# (EDK2 BaseUefiDecompressLib semantics): LZ77 + Huffman, 8-byte
+# header (compressed size, original size), MSB-first bit stream.
+# Version 1 = EFI standard (position-code width 4), version 2 =
+# Tiano (width 5).  Canonical Huffman codes are assigned by
+# (code length, symbol), matching MakeTable in the reference.
+
+_EFI_NC = 510          # char/length symbols
+_EFI_NT = 19           # extra-set symbols
+_EFI_MAXNP = 31        # position symbols
+_EFI_THRESHOLD = 3
+
+
+class _BitReader:
+    def __init__(self, data: bytes):
+        self.data = data
+        self.pos = 0          # byte position
+        self.bitbuf = 0       # pending bits, MSB-first in low bits
+        self.bitcnt = 0
+
+    def getbits(self, n: int) -> int:
+        while self.bitcnt < n:
+            byte = self.data[self.pos] if self.pos < len(self.data) else 0
+            self.pos += 1
+            self.bitbuf = (self.bitbuf << 8) | byte
+            self.bitcnt += 8
+        self.bitcnt -= n
+        value = (self.bitbuf >> self.bitcnt) & ((1 << n) - 1) if n else 0
+        self.bitbuf &= (1 << self.bitcnt) - 1
+        return value
+
+    def peek(self, n: int) -> int:
+        while self.bitcnt < n:
+            byte = self.data[self.pos] if self.pos < len(self.data) else 0
+            self.pos += 1
+            self.bitbuf = (self.bitbuf << 8) | byte
+            self.bitcnt += 8
+        return (self.bitbuf >> (self.bitcnt - n)) & ((1 << n) - 1)
+
+
+class _Huffman:
+    """Canonical Huffman table; single-symbol tables consume no bits."""
+
+    def __init__(self, lengths: list[int], single: int | None = None):
+        self.single = single
+        self.lengths = lengths
+        self.map: dict[tuple[int, int], int] = {}
+        self.max_len = 0
+        if single is None:
+            code = 0
+            for length in range(1, 17):
+                for sym, ln in enumerate(lengths):
+                    if ln == length:
+                        self.map[(length, code)] = sym
+                        code += 1
+                code <<= 1
+            self.max_len = max(lengths, default=0)
+
+    def decode(self, br: _BitReader) -> int:
+        if self.single is not None:
+            return self.single
+        code = 0
+        for length in range(1, self.max_len + 1):
+            code = (code << 1) | br.getbits(1)
+            sym = self.map.get((length, code))
+            if sym is not None:
+                return sym
+        raise ValueError("Huffmanコードが不正")
+
+
+def _efi_read_pt_len(br: _BitReader, nn: int, nbit: int,
+                     special: int) -> _Huffman:
+    number = br.getbits(nbit)
+    if number == 0:
+        return _Huffman([0] * nn, single=br.getbits(nbit))
+    lengths = [0] * nn
+    index = 0
+    while index < number and index < nn:
+        char_c = br.peek(3)
+        if char_c == 7:
+            # 3 bits of 1, then count further 1 bits.
+            br.getbits(3)
+            while br.getbits(1):
+                char_c += 1
+                if char_c > 16:
+                    raise ValueError("コード長が16を超える")
+        else:
+            br.getbits(3)
+        if char_c > 16:
+            raise ValueError("コード長が16を超える")
+        lengths[index] = char_c
+        index += 1
+        if index == special:
+            zeros = br.getbits(2)
+            for _ in range(zeros):
+                if index < nn:
+                    lengths[index] = 0
+                    index += 1
+    return _Huffman(lengths)
+
+
+def _efi_read_c_len(br: _BitReader, pt: _Huffman) -> _Huffman:
+    number = br.getbits(9)
+    if number == 0:
+        return _Huffman([0] * _EFI_NC, single=br.getbits(9))
+    lengths = [0] * _EFI_NC
+    index = 0
+    while index < number and index < _EFI_NC:
+        char_c = pt.decode(br)
+        if char_c <= 2:
+            zeros = (1 if char_c == 0 else
+                     br.getbits(4) + 3 if char_c == 1 else
+                     br.getbits(9) + 20)
+            for _ in range(zeros):
+                if index < _EFI_NC:
+                    lengths[index] = 0
+                    index += 1
+        else:
+            if char_c - 2 > 16:
+                raise ValueError("コード長が16を超える")
+            lengths[index] = char_c - 2
+            index += 1
+    return _Huffman(lengths)
+
+
+def efi_decompress(data: bytes, version: int = 2,
+                   expected: int | None = None) -> bytes | None:
+    """Decompress EFI-standard (version=1) or Tiano (version=2) data.
+
+    `data` includes the 8-byte header.  Returns None on any
+    inconsistency instead of guessing.
+    """
+    if len(data) < 8 or version not in (1, 2):
+        return None
+    comp_size, orig_size = struct.unpack_from("<II", data, 0)
+    if orig_size == 0 or orig_size > MAX_DECOMPRESSED:
+        return None
+    if expected not in (None, 0) and orig_size != expected:
+        return None
+    if comp_size > len(data) - 8:
+        return None
+    pbit = 4 if version == 1 else 5
+    br = _BitReader(data[8:8 + comp_size])
+    out = bytearray()
+    try:
+        while len(out) < orig_size:
+            block_size = br.getbits(16)
+            if block_size == 0:
+                return None
+            pt = _efi_read_pt_len(br, _EFI_NT, 5, 3)
+            c_table = _efi_read_c_len(br, pt)
+            p_table = _efi_read_pt_len(br, _EFI_MAXNP, pbit, -1)
+            for _ in range(block_size):
+                if len(out) >= orig_size:
+                    break
+                sym = c_table.decode(br)
+                if sym < 256:
+                    out.append(sym)
+                else:
+                    length = sym - (256 - _EFI_THRESHOLD)
+                    pos_sym = p_table.decode(br)
+                    if pos_sym > 1:
+                        distance = (1 << (pos_sym - 1)) + \
+                            br.getbits(pos_sym - 1) + 1
+                    else:
+                        distance = pos_sym + 1
+                    start = len(out) - distance
+                    if start < 0:
+                        return None
+                    for i in range(length):
+                        out.append(out[start + i])
+                        if len(out) >= orig_size:
+                            break
+    except (ValueError, IndexError):
+        return None
+    return bytes(out) if len(out) == orig_size else None
+
+
+
 # --------------------------------------------------------------- sections
 
 @dataclass
@@ -385,8 +568,18 @@ def _parse_section_body(node: SectionNode, buf: bytes, pos: int, size: int,
             node.lzma_prefix4 = prefix4
             node.children = parse_sections(out, 0, len(out), depth + 1,
                                            warnings)
+        elif ctype == 1:
+            comp = bytes(buf[payload_start:end])
+            out = efi_decompress(comp, version=1, expected=unc_len)
+            if out is None:
+                node.warnings.append("EFI標準圧縮セクションを展開できない")
+                warnings.append(f"EFI標準圧縮展開失敗 @0x{pos:x}")
+                return
+            node.inner = out
+            node.children = parse_sections(out, 0, len(out), depth + 1,
+                                           warnings)
         else:
-            msg = f"未対応の圧縮種別 {ctype} @0x{pos:x}（Tiano等）"
+            msg = f"未対応の圧縮種別 {ctype} @0x{pos:x}"
             node.warnings.append(msg)
             warnings.append(msg)
         return
@@ -413,6 +606,17 @@ def _parse_section_body(node: SectionNode, buf: bytes, pos: int, size: int,
                 return
             node.inner = out
             node.lzma_prefix4 = prefix4
+            node.payload_rel = data_off
+            node.children = parse_sections(out, 0, len(out), depth + 1,
+                                           warnings)
+        elif guid == TIANO_GUID:
+            comp = bytes(buf[payload_start:end])
+            out = efi_decompress(comp, version=2)
+            if out is None:
+                node.warnings.append("Tiano圧縮セクションを展開できない")
+                warnings.append(f"Tiano展開失敗 @0x{pos:x}")
+                return
+            node.inner = out
             node.payload_rel = data_off
             node.children = parse_sections(out, 0, len(out), depth + 1,
                                            warnings)
@@ -1524,6 +1728,10 @@ def rebuild_ffs(image: bytes, ffs: FfsFile,
             if payload_rel <= 0:
                 raise SectionRebuildError("GUIDセクションのpayload位置が不明")
             h = node.header_len
+            if node.guid == TIANO_GUID:
+                raise SectionRebuildError(
+                    "Tiano圧縮セクションは再圧縮できないため、"
+                    "このモジュールへの表示パッチは行わない")
             if node.guid == LZMA_GUID:
                 payload = _recompress(stream, node.lzma_prefix4)
                 prefix = bytearray(node.raw()[:payload_rel])

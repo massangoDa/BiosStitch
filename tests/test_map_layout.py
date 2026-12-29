@@ -1,7 +1,5 @@
 """Generic (FV GUID set) placement proof tests on synthetic images."""
-import json
 import struct
-import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -222,46 +220,17 @@ def test_overlapping_dump_placements_are_not_proven():
     assert reasons[hex(0x4000)] == "候補が複数"
 
 
-def test_cli_json_exit_codes_and_hint(tmp_path):
+def test_map_layout_function_and_gui_only():
+    # BiosStitch is GUI-only: map_layout is an internal module with
+    # no CLI entry point (gui.py is the only entry).
     official_fvs = [(0x1000 + i * 0x2000, fv_with_n_files(3))
                     for i in range(3)]
     official = make_image(0x8000, official_fvs)
     dump = make_image(0x8000, [
         (0x1000 + i * 0x2000, official_fvs[i][1]) for i in range(3)])
-    off_p = tmp_path / "official.bin"
-    dmp_p = tmp_path / "dump.bin"
-    off_p.write_bytes(official)
-    dmp_p.write_bytes(dump)
-    script = Path(ml.__file__)
-    proc = subprocess.run(
-        [sys.executable, str(script), str(off_p), str(dmp_p)],
-        check=False, capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stderr
-    out = json.loads(proc.stdout)
+    out = ml.map_layout(official, dump)
     assert out["proven"] is True and len(out["segments"]) == 3
-    assert "hint" not in out
-
-    # Not provable -> exit 1.
     one_fv = make_image(0x2000, [(0x1000, official_fvs[0][1])])
-    one_p = tmp_path / "one.bin"
-    one_p.write_bytes(one_fv)
-    proc = subprocess.run(
-        [sys.executable, str(script), str(off_p), str(one_p)],
-        check=False, capture_output=True, text=True)
-    assert proc.returncode == 1
-    assert json.loads(proc.stdout)["proven"] is False
-
-    # No FV in the official file -> hint to unpack first.
-    plain_p = tmp_path / "plain.bin"
-    plain_p.write_bytes(b"\xff" * 0x1000)
-    proc = subprocess.run(
-        [sys.executable, str(script), str(plain_p), str(dmp_p)],
-        check=False, capture_output=True, text=True)
-    assert proc.returncode == 1
-    out = json.loads(proc.stdout)
-    assert out["official_volumes"] == 0 and "hint" in out
-
-    # Wrong argument count -> usage error.
-    proc = subprocess.run([sys.executable, str(script)], check=False,
-                          capture_output=True, text=True)
-    assert proc.returncode != 0 and "usage" in proc.stderr.lower()
+    assert ml.map_layout(official, one_fv)["proven"] is False
+    assert ml.map_layout(b"\xff" * 0x1000, dump)["official_volumes"] == 0
+    assert "__main__" not in Path(ml.__file__).read_text()

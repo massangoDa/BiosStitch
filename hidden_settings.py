@@ -50,6 +50,8 @@ DISPLAY_ALWAYS_HIDDEN = "常に非表示"
 DISPLAY_CONDITIONAL_HIDDEN = "条件つき非表示"
 DISPLAY_UNREACHABLE = "到達不能"
 DISPLAY_UNKNOWN = "不明"
+DISPLAY_DISABLED = "表示中（操作不可）"
+DISPLAY_CONDITIONAL_DISABLED = "条件つき操作不可"
 
 RISK_PROHIBITED = "禁止"
 RISK_HIGH = "高"
@@ -998,8 +1000,12 @@ def _build_item(data: bytes, doc: hii_ifr.FormSetDoc,
 
 def _classify_display(item: SettingItem, rq: hii_ifr.RawQuestion,
                       conds: list[ConditionResult]) -> None:
-    hiding = [c for c in conds if c.kind in _HIDING_CONDITIONS]
-    bad = [c for c in hiding if not c.parse_ok]
+    # SuppressIf hides; GrayOutIf/DisableIf only make the item
+    # inoperable while visible.  Do not call the latter "非表示".
+    hiding = [c for c in conds if c.kind == "SuppressIf"]
+    disabling = [c for c in conds if c.kind in ("GrayOutIf", "DisableIf")]
+    all_conds = hiding + disabling
+    bad = [c for c in all_conds if not c.parse_ok]
     if bad:
         item.display_state = DISPLAY_UNKNOWN
         reasons = [f"{c.kind}: {c.reason}" for c in bad]
@@ -1011,6 +1017,10 @@ def _classify_display(item: SettingItem, rq: hii_ifr.RawQuestion,
             f"フォーム FormId=0x{rq.form_id:x} がどのメニューからも"
             "参照されていない" if rq.form_id is not None else
             "フォームがどのメニューからも参照されていない")
+        extra = [c for c in all_conds if c.truth in ("true", "runtime")]
+        if extra:
+            item.hidden_reason += "。加えて条件あり: " + " / ".join(
+                f"{c.kind}({c.text})" for c in extra)
         return
     true_conds = [c for c in hiding if c.truth == "true"]
     if true_conds:
@@ -1026,6 +1036,21 @@ def _classify_display(item: SettingItem, rq: hii_ifr.RawQuestion,
             deps = ", ".join(f"Q0x{q:x}" for q in c.depends_on) or "不明な設定"
             parts.append(f"{c.kind}({c.text}) が {deps} に依存")
         item.hidden_reason = "条件つき非表示: " + " / ".join(parts)
+        return
+    true_dis = [c for c in disabling if c.truth == "true"]
+    if true_dis:
+        item.display_state = DISPLAY_DISABLED
+        item.hidden_reason = "表示されるが操作できない: " + " / ".join(
+            f"{c.kind}({c.text})" for c in true_dis)
+        return
+    runtime_dis = [c for c in disabling if c.truth == "runtime"]
+    if runtime_dis:
+        item.display_state = DISPLAY_CONDITIONAL_DISABLED
+        parts = []
+        for c in runtime_dis:
+            deps = ", ".join(f"Q0x{q:x}" for q in c.depends_on) or "不明な設定"
+            parts.append(f"{c.kind}({c.text}) が {deps} に依存")
+        item.hidden_reason = "条件つき操作不可: " + " / ".join(parts)
         return
     item.display_state = DISPLAY_VISIBLE
     item.hidden_reason = ""
@@ -1184,6 +1209,12 @@ def inspect_modification(image: bytes, target_offset: int, target_size: int,
                     break
             if checks.signature_match:
                 break
+    # Boot Guard manifests exist but no IBB range could be parsed:
+    # the protected scope is unknown, not "outside the IBB".
+    if not ibb_ranges and (b"__ACBP__" in image or b"__KEYM__" in image):
+        checks.unknown_integrity = True
+        checks.reasons.append(
+            "Boot GuardマニフェストはあるがIBB保護範囲を解析できない")
     # Known vendor integrity markers whose exact protected scope we do
     # not know how to map.  Boot Guard itself is mapped via IBB above.
     if not checks.in_ibb and not checks.signature_match:
@@ -1390,6 +1421,24 @@ def prepare_show(data: bytes, item: SettingItem) -> PreparedChange:
         return prepared
     leaf = ctx.doc.package_list.leaf
     blob = ctx.doc.package_list.blob
+    if leaf is not None:
+        def _path(nodes, target, trail=()):
+            for node in nodes:
+                if node is target:
+                    return trail + (node,)
+                found = _path(node.children, target, trail + (node,))
+                if found:
+                    return found
+            return None
+        path = _path(ffs.sections, leaf) or ()
+        for node in path:
+            if node.stype == 0x02 and node.guid not in (
+                    hii_ifr.LZMA_GUID, hii_ifr.CRC32_GUID,
+                    hii_ifr.TIANO_GUID):
+                prepared.refusal_reasons.append(
+                    f"未知のGUID定義セクション {node.guid} の内側にあるため、"
+                    "署名・暗号化の対象かどうか判定できない（不明）")
+                return prepared
     if leaf is None or not ctx.doc.package_list.patchable:
         prepared.refusal_reasons.append(
             "対象のHIIパッケージが書き換え可能なセクション内にない"
@@ -1640,7 +1689,18 @@ def prepare_value(data: bytes, item: SettingItem, new_value: Any
     loc = _find_variable_location(data, item)
     if loc is None:
         prepared.refusal_reasons.append(
-            "NVRAM変数がイメージ内に見つからない（未対応形式の可能性）")
+            "NVRAM変数がイメージ内に見つからない"
+            "（AMI NVAR等の未対応形式の可能性）")
+        return prepared
+    same = [v for store in find_variable_stores(data)
+            for v in store["variables"]
+            if v.name == item.var_name
+            and v.vendor.lower() == (item.var_guid or "").lower()
+            and v.state == 0x3F]
+    if len(same) > 1:
+        prepared.refusal_reasons.append(
+            f"同名・同GUIDの有効な変数が{len(same)}件あり、"
+            "どれが現在値か特定できない")
         return prepared
     if loc.store_auth:
         prepared.refusal_reasons.append(
@@ -1695,7 +1755,9 @@ def prepare_value(data: bytes, item: SettingItem, new_value: Any
     prepared.after_value = _format_value(item, bool(val) if item.type == "checkbox"
                                          else val)
     if item.display_state in (DISPLAY_ALWAYS_HIDDEN,
-                              DISPLAY_CONDITIONAL_HIDDEN):
+                              DISPLAY_CONDITIONAL_HIDDEN,
+                              DISPLAY_DISABLED,
+                              DISPLAY_CONDITIONAL_DISABLED):
         prepared.notes.append(
             "この操作は値だけを変更する。表示状態は変わらない"
             "（表示する操作は別途、1項目ずつ行う）")
@@ -1777,7 +1839,8 @@ def check_apply_conditions(prepared: PreparedChange, *,
                            dump_from_working_state: bool,
                            spi_recovery_confirmed: bool,
                            diff_confirmed: bool,
-                           base_sha256: str | None = None
+                           base_sha256: str | None = None,
+                           base_path: str | Path | None = None
                            ) -> list[str]:
     """Return reasons why application must be refused (empty = allowed)."""
     reasons: list[str] = []
@@ -1794,6 +1857,24 @@ def check_apply_conditions(prepared: PreparedChange, *,
     backups = list(backup_paths or [])
     if len(backups) < 2:
         reasons.append("一致する2回分のバックアップが指定されていない")
+    resolved = []
+    for bp in backups:
+        try:
+            resolved.append(Path(bp).resolve())
+        except OSError:
+            resolved.append(Path(bp))
+    if len(set(resolved)) < len(resolved):
+        reasons.append(
+            "同じファイルを2回指定しても2回分のバックアップにはならない")
+    if base_path is not None:
+        try:
+            base_resolved = Path(base_path).resolve()
+        except OSError:
+            base_resolved = Path(base_path)
+        if base_resolved in resolved:
+            reasons.append(
+                "ベースイメージ自身はバックアップとして数えない"
+                "（別に取得した2回分を指定する）")
     backup_hashes: list[str] = []
     for bp in backups:
         try:
@@ -1844,7 +1925,8 @@ def apply_change(prepared: PreparedChange, base_path: str | Path,
         prepared, backup_paths=backup_paths,
         dump_from_working_state=dump_from_working_state,
         spi_recovery_confirmed=spi_recovery_confirmed,
-        diff_confirmed=diff_confirmed, base_sha256=base_hash)
+        diff_confirmed=diff_confirmed, base_sha256=base_hash,
+        base_path=base)
     if reasons:
         raise ApplicationRefused(reasons)
     if prepared.new_bytes is None or prepared.after_sha256 is None:
@@ -1861,6 +1943,11 @@ def apply_change(prepared: PreparedChange, base_path: str | Path,
             pass
     if out_resolved in protected:
         raise ApplicationRefused(["入力ファイル（ベース/バックアップ）への上書きは禁止"])
+    record_path = Path(str(out) + ".hidden-settings.json")
+    if out.exists() or record_path.exists():
+        raise ApplicationRefused([
+            "出力先または記録ファイルが既に存在する（上書きしない）: "
+            f"{out}"])
     boot_result = _normalize_boot_result(boot_check_result)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(prepared.new_bytes)
@@ -1889,7 +1976,7 @@ def apply_change(prepared: PreparedChange, base_path: str | Path,
         boot_check_note="",
         applied_at=_now_iso(),
     )
-    record.record_path = str(Path(str(out) + ".hidden-settings.json"))
+    record.record_path = str(record_path)
     Path(record.record_path).write_text(
         json.dumps(record.to_dict(), ensure_ascii=False, indent=2),
         encoding="utf-8")
@@ -1953,16 +2040,22 @@ def revert_change(record: ApplyRecord | str | Path,
         out = applied.with_name(applied.stem + "_reverted" + applied.suffix)
     else:
         out = Path(output_path)
-    if out.resolve() in (applied.resolve(), Path(rec.output_path).resolve()):
-        # Still allowed only if writing a distinct revert target.
-        raise ApplicationRefused(["戻し先が適用後ファイルと同じ（別名を指定する）"])
     if out.resolve() == applied.resolve():
-        raise ApplicationRefused(["戻し先が適用後ファイルと同じ"])
+        raise ApplicationRefused(["戻し先が適用後ファイルと同じ（別名を指定する）"])
+    if out.exists():
+        raise ApplicationRefused([
+            f"戻し先が既に存在する（上書きしない）: {out}"])
+    digest = _sha256(restored)
+    matches = digest == rec.before_sha256
+    if not matches:
+        raise ApplicationRefused([
+            "戻し後のSHA-256が元ファイルと一致しないため書き込まない: "
+            f"{digest} != {rec.before_sha256}"])
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(restored)
     written = out.read_bytes()
-    digest = _sha256(written)
-    matches = digest == rec.before_sha256
+    if _sha256(written) != digest:
+        raise ApplicationRefused(["戻し先を読み戻すとハッシュが一致しない"])
     rec.reverted_to = str(out)
     rec.reverted_sha256 = digest
     if rpath is not None and str(rpath) not in ("", ".") \
@@ -1970,37 +2063,9 @@ def revert_change(record: ApplyRecord | str | Path,
         rpath.write_text(
             json.dumps(rec.to_dict(), ensure_ascii=False, indent=2),
             encoding="utf-8")
-    if not matches:
-        raise ApplicationRefused([
-            "戻し後のSHA-256が元ファイルと一致しない: "
-            f"{digest} != {rec.before_sha256}"])
     return RevertResult(output_path=str(out), sha256=digest,
                         original_sha256=rec.before_sha256,
                         matches_original=matches,
                         record_path=str(rpath) if rpath else "")
 
 
-# --------------------------------------------------------------- CLI/report
-
-def _main(argv: list[str]) -> int:
-    import argparse
-    ap = argparse.ArgumentParser(
-        description="隠し設定の検出（読み取り専用。書き込みは行わない）")
-    ap.add_argument("image", help="BIOSダンプ (.bin)")
-    ap.add_argument("--json", action="store_true", help="JSONで出力")
-    args = ap.parse_args(argv)
-    res = detect_hidden_settings(args.image)
-    if args.json:
-        print(json.dumps({
-            "path": res.path, "size": res.size, "sha256": res.sha256,
-            "modules": res.modules, "warnings": res.warnings,
-            "items": [i.as_dict() for i in res.items],
-        }, ensure_ascii=False, indent=2))
-    else:
-        print(format_detection_report(res))
-    return 0
-
-
-if __name__ == "__main__":
-    import sys
-    raise SystemExit(_main(sys.argv[1:]))

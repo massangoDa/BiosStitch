@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """公式ファイルとダンプの対応位置を FV 単位で証明する(読み取り専用・機種非依存)。"""
-import json
 import struct
-import sys
 from collections import defaultdict
 
 
@@ -88,12 +86,3 @@ def map_layout(official, dump, min_volumes=3):
             "official_volumes": len(off_v), "dump_volumes": len(dmp_v)}
 
 
-if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: map_layout.py 公式ファイル ダンプ")
-    with open(sys.argv[1], "rb") as a, open(sys.argv[2], "rb") as d:
-        r = map_layout(a.read(), d.read())
-    if not r["official_volumes"]:
-        r["hint"] = "FVが見えません。先に公式ファイルを展開してください"
-    print(json.dumps(r, indent=2, ensure_ascii=False))
-    sys.exit(0 if r["proven"] else 1)
