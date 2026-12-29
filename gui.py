@@ -643,7 +643,7 @@ class MainWindow(QMainWindow):
             "値を変えるときだけ入力（例: 1 / Off / 有効）")
         self.hidden_value_edit.setEnabled(False)
         prep_row.addWidget(self.hidden_value_edit, stretch=1)
-        self.hidden_prepare_btn = QPushButton("差分を確認して適用へ")
+        self.hidden_prepare_btn = QPushButton("変更を作って確認する")
         self.hidden_prepare_btn.setProperty("primary", True)
         self.hidden_prepare_btn.setEnabled(False)
         self.hidden_prepare_btn.clicked.connect(self.on_prepare_hidden)
@@ -2691,10 +2691,10 @@ class MainWindow(QMainWindow):
             return
         # Show the full before/after diff and require confirmation.
         dialog = QDialog(self)
-        dialog.setWindowTitle("変更前後の差分の確認")
+        dialog.setWindowTitle("変更内容の確認")
         dlg_layout = QVBoxLayout(dialog)
         label = QLabel(
-            "以下の変更を適用します。1回の適用は1項目です。"
+            "変更後のイメージを作りました。内容を確認して、保存するかどうか決めてください。1回に変更するのは1項目です。"
             "表示する操作と値の変更は同時に行いません。")
         label.setWordWrap(True)
         dlg_layout.addWidget(label)
@@ -2702,10 +2702,10 @@ class MainWindow(QMainWindow):
         text.setFont(QFont("monospace", 9))
         text.setPlainText(prep.report())
         dlg_layout.addWidget(text)
-        diff_chk = QCheckBox("変更前後の差分を確認した")
+        diff_chk = QCheckBox("変更内容を確認した")
         dlg_layout.addWidget(diff_chk)
         row = QHBoxLayout()
-        ok_btn = QPushButton("この内容で適用へ進む")
+        ok_btn = QPushButton("この内容で保存する")
         ok_btn.setEnabled(False)
         diff_chk.toggled.connect(ok_btn.setEnabled)
         cancel_btn = QPushButton("やめる")
