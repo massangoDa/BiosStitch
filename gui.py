@@ -187,8 +187,41 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("BiosStitch — BIOS診断・比較・合成")
-        self.resize(1680, 880)
-        self.setMinimumWidth(1280)
+        self.resize(1440, 860)
+        self.setMinimumWidth(1100)
+        self.setStyleSheet("""
+            QPushButton { padding: 6px 12px; border: 1px solid palette(mid);
+                          border-radius: 6px; }
+            QPushButton:hover:enabled { border-color: palette(highlight); }
+            QPushButton:disabled { color: palette(mid); }
+            QPushButton[primary="true"] {
+                background: palette(highlight); color: palette(highlighted-text);
+                border-color: palette(highlight); font-weight: bold; }
+            QPushButton[primary="true"]:disabled {
+                background: palette(button); color: palette(mid);
+                border-color: palette(mid); }
+            QLineEdit, QComboBox { padding: 5px 8px;
+                border: 1px solid palette(mid); border-radius: 6px; }
+            QGroupBox { border: 1px solid palette(mid); border-radius: 8px;
+                        margin-top: 10px; padding: 10px 8px 8px 8px; }
+            QGroupBox::title { subcontrol-origin: margin; left: 8px;
+                               padding: 0 4px; font-weight: bold; }
+            QTabWidget::pane { border: 1px solid palette(mid);
+                               border-radius: 6px; top: -1px; }
+            QTabBar::tab { padding: 7px 14px; border: 1px solid palette(mid);
+                           border-bottom: none; border-top-left-radius: 6px;
+                           border-top-right-radius: 6px; }
+            QTabBar::tab:selected { font-weight: bold;
+                                    background: palette(base); }
+            QTabBar::tab:disabled { color: palette(mid); }
+            QTableWidget, QTreeWidget, QTextEdit {
+                border: 1px solid palette(mid); border-radius: 6px;
+                alternate-background-color: palette(alternate-base); }
+            QHeaderView::section { padding: 5px 8px; font-weight: bold;
+                border: none; border-bottom: 1px solid palette(mid); }
+            QSplitter::handle { width: 6px; }
+            QCheckBox { spacing: 6px; }
+        """)
         self.analysis: bb.Analysis | None = None
         self.diagnosis: dg.Diagnosis | None = None
         self.hidden_result: hset.HiddenSettingsResult | None = None
@@ -220,18 +253,24 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
 
-        self.file_info = QLabel("ダンプを開いてください")
-        self.file_info.setFont(QFont("monospace"))
-        layout.addWidget(self.file_info)
-
-        tools_row = QHBoxLayout()
+        top_bar = QHBoxLayout()
+        title = QLabel("BiosStitch")
+        title_font = title.font()
+        title_font.setBold(True)
+        title_font.setPointSize(title_font.pointSize() + 4)
+        title.setFont(title_font)
+        top_bar.addWidget(title)
+        self.file_info = QLabel("ダンプ未選択")
+        self.file_info.setFont(QFont("monospace", 9))
+        top_bar.addWidget(self.file_info, stretch=1)
         self.tools_status = QLabel("外部ツール: 確認中…")
+        self.tools_status.setStyleSheet("color: gray;")
+        top_bar.addWidget(self.tools_status)
         self.tools_retry_btn = QPushButton("外部ツールを再試行")
         self.tools_retry_btn.setVisible(False)
         self.tools_retry_btn.clicked.connect(self.on_tools_retry)
-        tools_row.addWidget(self.tools_status, stretch=1)
-        tools_row.addWidget(self.tools_retry_btn)
-        layout.addLayout(tools_row)
+        top_bar.addWidget(self.tools_retry_btn)
+        layout.addLayout(top_bar)
 
         # Three panes: left = file tree, center = the existing
         # conclusion / region map / tables, right = before/after
@@ -244,26 +283,29 @@ class MainWindow(QMainWindow):
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(6)
-        files_title = QLabel("ファイル")
+        files_title = QLabel("1. ファイルを選ぶ")
         files_title.setFont(QFont("", -1, QFont.Weight.Bold))
         left_layout.addWidget(files_title)
         self.file_tree = QTreeWidget()
         self.file_tree.setHeaderLabels(["ファイル / 区画", "サイズ"])
-        self.file_tree.setColumnWidth(0, 210)
+        self.file_tree.setColumnWidth(0, 165)
+        self.file_tree.setColumnWidth(1, 70)
+        self.file_tree.header().setStretchLastSection(False)
         self.file_tree.itemClicked.connect(self.on_tree_clicked)
         self.file_tree.itemDoubleClicked.connect(self.on_tree_double_clicked)
         left_layout.addWidget(self.file_tree, stretch=1)
         self.dump_edit = self._path_field(
-            left_layout, "ダンプ",
+            left_layout, "ダンプ（チップから読んだ元ファイル）",
             "チップから読み出した元ファイル。読み取り専用で扱う")
         self.official_edit = self._path_field(
-            left_layout, "公式ファイル（診断だけなら不要）",
+            left_layout, "公式ファイル（合成するときだけ）",
             "メーカー配布のBIOS。合成で置き換える元になる。"
             "ダンプ単体の診断だけなら空のままでよい")
         self.dump_edit.textChanged.connect(self._on_dump_changed)
         self.official_edit.textChanged.connect(self._on_official_changed)
         open_row = QHBoxLayout()
         open_dump_btn = QPushButton("ダンプを開く")
+        open_dump_btn.setProperty("primary", True)
         open_dump_btn.clicked.connect(lambda: self._pick(
             self.dump_edit, "BIOSダンプ (*.bin *.rom);;すべて (*)"))
         open_official_btn = QPushButton("公式ファイルを開く")
@@ -273,7 +315,7 @@ class MainWindow(QMainWindow):
         open_row.addWidget(open_dump_btn)
         open_row.addWidget(open_official_btn)
         left_layout.addLayout(open_row)
-        self.detail_box = QGroupBox("詳細設定（外部ツールのパス上書き）")
+        self.detail_box = QGroupBox("詳細設定")
         self.detail_box.setCheckable(True)
         self.detail_box.setChecked(False)
         detail_layout = QVBoxLayout(self.detail_box)
@@ -323,7 +365,7 @@ class MainWindow(QMainWindow):
         self.clear_rec_btn.setEnabled(False)
         self.clear_rec_btn.setToolTip(
             "置き換える区画のチェックをすべて外し、ダンプのままにします")
-        self.full_base_btn = QPushButton("公式フルbinを土台にキーを移植")
+        self.full_base_btn = QPushButton("公式を土台にキーを移植")
         self.full_base_btn.setEnabled(False)
         self.full_base_btn.setToolTip(
             "公式ファイルがフルSPIイメージのとき、Descriptor/ME/GbE等も"
@@ -331,6 +373,7 @@ class MainWindow(QMainWindow):
             "ライセンスキー（シリアル・MAC・Windowsキー・LENV/EVSA/DMI等）"
             "だけを移植します。個体情報FVはダンプのまま保持します")
         self.build_btn = QPushButton("4. 合成を保存")
+        self.build_btn.setProperty("primary", True)
         self.build_btn.setEnabled(False)
         self.build_btn.setToolTip(
             "変わる範囲と起動チェックを確認画面で見てから、"
@@ -368,13 +411,14 @@ class MainWindow(QMainWindow):
         self.next_step.setFont(QFont("", -1, QFont.Weight.Bold))
         self.next_step.setWordWrap(True)
         self.next_step.setStyleSheet(
-            "QLabel { background-color: #E8F0FE; color: #174EA6;"
-            " border: 1px solid #AECBFA; border-radius: 4px;"
-            " padding: 6px 8px; }")
+            "QLabel { border: 1px solid palette(highlight);"
+            " border-radius: 6px; padding: 7px 10px; }")
         center_layout.addWidget(self.next_step)
 
-        self.build_reason = QLabel("合成ファイルを保存できない理由: まだ比較・解析していない")
+        self.build_reason = QLabel("")
         self.build_reason.setWordWrap(True)
+        self.build_reason.setStyleSheet("color: gray;")
+        self.build_reason.setVisible(False)
         center_layout.addWidget(self.build_reason)
 
         self.job_status = QLabel("")
@@ -390,7 +434,7 @@ class MainWindow(QMainWindow):
         self._job_timer.setInterval(500)
         self._job_timer.timeout.connect(self._tick_job_status)
 
-        self.conclusion = QLabel("結論: まだ診断していない")
+        self.conclusion = QLabel("ダンプを選ぶと自動で診断します")
         self.conclusion.setWordWrap(True)
         font = self.conclusion.font()
         font.setBold(True)
@@ -398,8 +442,7 @@ class MainWindow(QMainWindow):
         self.conclusion.setFont(font)
         center_layout.addWidget(self.conclusion)
         self.conclusion_legend = QLabel(
-            "記号: ✕異常あり / !注意 / ✓異常未検出 / ?未確認 / i情報　"
-            "｜　区画マップは番地順。クリックか←→キーで選択")
+            "✕異常あり / !注意 / ✓異常未検出 / ?未確認 / i情報")
         self.conclusion_legend.setWordWrap(True)
         self.conclusion_legend.setStyleSheet("color: gray;")
         center_layout.addWidget(self.conclusion_legend)
@@ -418,8 +461,7 @@ class MainWindow(QMainWindow):
         diag_layout = QVBoxLayout(diag_tab)
         diag_layout.setContentsMargins(6, 6, 6, 6)
         diag_layout.addWidget(self._hint_label(
-            "ダンプ単体の検査結果です。行を選ぶと右の「選択項目の詳細」に"
-            "根拠と次の一手、右端にその番地の内容が出ます。"))
+            "行を選ぶと右に根拠と次の一手が出ます。"))
         self.show_info = QCheckBox("情報(i)の項目も表示する")
         self.show_info.toggled.connect(lambda _v: self._fill_findings())
         diag_layout.addWidget(self.show_info)
@@ -432,20 +474,25 @@ class MainWindow(QMainWindow):
             "詳細": "判定の根拠",
             "次の一手": "おすすめの対応",
         })
+        dh = self.diag_table.horizontalHeader()
+        for col in (0, 1, 2):
+            dh.setSectionResizeMode(
+                col, QHeaderView.ResizeMode.ResizeToContents)
+        dh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        dh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.diag_table.setColumnWidth(4, 170)
+        dh.setStretchLastSection(False)
+        self.diag_table.setWordWrap(True)
         self.diag_table.itemSelectionChanged.connect(self.on_finding_selected)
         diag_layout.addWidget(self.diag_table, stretch=1)
-        self.center_tabs.addTab(diag_tab, "診断結果")
+        self.center_tabs.addTab(diag_tab, "診断")
 
         seg_tab = QWidget()
         seg_layout = QVBoxLayout(seg_tab)
         seg_layout.setContentsMargins(6, 6, 6, 6)
         seg_layout.addWidget(self._hint_label(
-            "「置き換える」にチェックした区画だけを公式ファイルの内容に"
-            "置き換えます。解析すると推奨区間が自動で選ばれます"
-            "（個体情報・NVRAMは残し、コードは新しくする）。BIOS区画の"
-            "下の子行はFVやFV以外の領域で、置き換えは子行のチェックで決まります。"
-            "公式ファイルがフルbinのときは「公式フルbinを土台にキーを移植」で、"
-            "公式側を土台にしてダンプのライセンスキー・個体キーだけを戻せます。"))
+            "チェックした区画だけ公式の内容に置き換えます。"
+            "解析直後は推奨区間が自動で選ばれています。"))
         rec_row = QHBoxLayout()
         rec_row.addWidget(self.apply_rec_btn)
         rec_row.addWidget(self.clear_rec_btn)
@@ -463,19 +510,20 @@ class MainWindow(QMainWindow):
             "推奨": "ツールのおすすめ（解析時に自動選択。「推奨を選び直す」で再適用）",
             "保護": "個体情報を含む位置（ME/GbE/NVRAM等）は既定で保持",
         })
+        sh = self.seg_table.horizontalHeader()
+        sh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        sh.setStretchLastSection(False)
         self.seg_table.itemChanged.connect(self._on_selection_changed)
         self.seg_table.itemSelectionChanged.connect(self.on_segment_selected)
         seg_layout.addWidget(self.seg_table, stretch=1)
-        self.center_tabs.addTab(seg_tab, "比較・置き換え")
+        self.center_tabs.addTab(seg_tab, "置き換えを選ぶ")
 
         prot_tab = QWidget()
         prot_layout = QVBoxLayout(prot_tab)
         prot_layout.setContentsMargins(6, 6, 6, 6)
         prot_layout.addWidget(self._hint_label(
-            "個体情報・ライセンスキー（シリアル・MACアドレス・Windowsキー・"
-            "MSDM/SLIC・LENV/EVSA/DMIストア等）を含む範囲です。"
-            "チェックした範囲は合成時にダンプの値へ戻します。通常は全て"
-            "チェックのままで構いません。"))
+            "チェックした範囲は合成時にダンプの値へ戻します。"
+            "通常は全てチェックのまま。"))
         self.prot_table = self._table(
             ["保護する", "種類", "番地", "サイズ", "確度", "プレビュー"])
         self._set_header_tooltips(self.prot_table, {
@@ -486,23 +534,22 @@ class MainWindow(QMainWindow):
             "確度": "検出の確かさ（高／中／低）",
             "プレビュー": "マスク表示した値の例（秘密は表示しない）",
         })
+        ph = self.prot_table.horizontalHeader()
+        ph.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        ph.setStretchLastSection(False)
         self.prot_table.itemChanged.connect(self._on_selection_changed)
         self.prot_table.itemSelectionChanged.connect(
             self.on_protected_selected)
         prot_layout.addWidget(self.prot_table, stretch=1)
-        self.center_tabs.addTab(prot_tab, "個体情報の保護")
+        self.center_tabs.addTab(prot_tab, "個体情報")
 
         # ---- hidden settings (detection + guarded enabling) ----
         hidden_tab = QWidget()
         hidden_layout = QVBoxLayout(hidden_tab)
         hidden_layout.setContentsMargins(6, 6, 6, 6)
         hidden_layout.addWidget(self._hint_label(
-            "表示状態と「変更時の危険度」は別物です。表示中でも、値を変えると"
-            "危ない項目は危険度が高くなります。「禁止」は一覧に出ること自体が"
-            "異常なのではなく、その項目を表示／変更する操作をこのツールでは"
-            "行わないという意味です（パスワード・TPM・ME・Boot Guard・"
-            "Flash書き込み保護など）。「表示する／非表示にする／値を変える」は"
-            "別操作で同時には行わず、1回の適用は1項目です。"))
+            "危険度は「変更したとき」の危険度で、表示中かどうかとは別。"
+            "「禁止」はこのツールでは変更しない項目です。"))
         hidden_btn_row = QHBoxLayout()
         self.hidden_detect_btn = QPushButton("ダンプから隠し設定を検出")
         self.hidden_detect_btn.setToolTip(
@@ -561,6 +608,13 @@ class MainWindow(QMainWindow):
         self.hidden_table.horizontalHeader().sectionClicked.connect(
             self._hidden_header_clicked)
         hidden_layout.addWidget(self.hidden_table, stretch=1)
+        self.hidden_selected_label = QLabel("項目を選んでください")
+        self.hidden_selected_label.setFont(
+            QFont("", -1, QFont.Weight.Bold))
+        self.hidden_selected_label.setWordWrap(True)
+        hidden_layout.addWidget(self.hidden_selected_label)
+        change_box = QGroupBox("変更する（1回に1項目だけ）")
+        change_layout = QVBoxLayout(change_box)
         prep_row = QHBoxLayout()
         prep_row.addWidget(QLabel("操作:"))
         self.hidden_mode = QComboBox()
@@ -570,17 +624,25 @@ class MainWindow(QMainWindow):
         self.hidden_mode.setToolTip(
             "表示する=IFR条件をパッチ / 非表示にする=SuppressIf追加 / "
             "値を変える=NVRAMだけを書き換え。同時には行わない")
+        self.hidden_mode.currentIndexChanged.connect(
+            lambda _i: self.hidden_value_edit.setEnabled(
+                self.hidden_mode.currentData() == hset.MODE_VALUE))
         prep_row.addWidget(self.hidden_mode)
         prep_row.addWidget(QLabel("変更後の値:"))
         self.hidden_value_edit = QLineEdit()
         self.hidden_value_edit.setPlaceholderText(
             "値を変えるときだけ入力（例: 1 / Off / 有効）")
+        self.hidden_value_edit.setEnabled(False)
         prep_row.addWidget(self.hidden_value_edit, stretch=1)
-        self.hidden_prepare_btn = QPushButton("差分を準備して確認")
+        self.hidden_prepare_btn = QPushButton("差分を確認して適用へ")
+        self.hidden_prepare_btn.setProperty("primary", True)
         self.hidden_prepare_btn.setEnabled(False)
         self.hidden_prepare_btn.clicked.connect(self.on_prepare_hidden)
         prep_row.addWidget(self.hidden_prepare_btn)
-        hidden_layout.addLayout(prep_row)
+        change_layout.addLayout(prep_row)
+        hidden_layout.addWidget(change_box)
+        apply_box = QGroupBox("適用条件（全部必須）")
+        apply_layout = QVBoxLayout(apply_box)
         backup_row = QHBoxLayout()
         backup_row.addWidget(QLabel("バックアップ1:"))
         self.hidden_backup1_edit = QLineEdit()
@@ -608,7 +670,7 @@ class MainWindow(QMainWindow):
         b2_btn.clicked.connect(lambda: self._pick(
             self.hidden_backup2_edit, "BIOSダンプ (*.bin *.rom);;すべて (*)"))
         backup_row.addWidget(b2_btn)
-        hidden_layout.addLayout(backup_row)
+        apply_layout.addLayout(backup_row)
         confirm_row = QHBoxLayout()
         self.hidden_working_chk = QCheckBox(
             "正常に起動する状態で取得したダンプである")
@@ -617,18 +679,23 @@ class MainWindow(QMainWindow):
         confirm_row.addWidget(self.hidden_working_chk)
         confirm_row.addWidget(self.hidden_spi_chk)
         confirm_row.addStretch(1)
-        hidden_layout.addLayout(confirm_row)
+        apply_layout.addLayout(confirm_row)
+        hidden_layout.addWidget(apply_box)
         hidden_layout.addWidget(self._hint_label(
-            "一覧の行を選ぶと右に全項目（現在値／変更後／非表示の理由／"
-            "変更時の危険度と根拠／変数・オフセット／戻し方）を表示します。"
-            "適用には一致する2回分のバックアップ（同じファイルの2回指定や"
-            "元ファイル自身は不可）・正常起動時のダンプ・SPI復旧確認・"
-            "差分確認がすべて必須で、別ファイルとして保存します。"))
+            "行を選ぶと右に詳細が出ます。1回の適用は1項目、"
+            "別ファイルとして保存します。"))
         self.center_tabs.addTab(hidden_tab, "隠し設定")
 
         self.center_tabs.setTabEnabled(1, False)
         self.center_tabs.setTabEnabled(2, False)
         center_layout.addWidget(self.center_tabs, stretch=1)
+        self._synth_header = [
+            self.diagnose_btn, self.extract_btn, self.analyze_btn,
+            self.build_btn, self.cancel_btn, self.next_step,
+            self.build_reason, self.conclusion, self.conclusion_legend,
+            self.region_map]
+        self.center_tabs.currentChanged.connect(
+            self._on_center_tab_changed)
 
         log_header = QHBoxLayout()
         self.log_box = QCheckBox("ログ")
@@ -649,40 +716,43 @@ class MainWindow(QMainWindow):
         center_layout.addWidget(self.log)
         main_splitter.addWidget(center)
 
-        # ---- right: before/after + evidence ----
-        right = QWidget()
-        right.setMinimumWidth(240)
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(6)
-        preview_title = QLabel("置き換え前／後")
-        preview_title.setFont(QFont("", -1, QFont.Weight.Bold))
-        right_layout.addWidget(preview_title)
-        self.preview = QTextEdit(readOnly=True)
-        self.preview.setFont(QFont("monospace", 9))
-        right_layout.addWidget(self.preview, stretch=3)
-        detail_title = QLabel("選択項目の詳細")
-        detail_title.setFont(QFont("", -1, QFont.Weight.Bold))
-        right_layout.addWidget(detail_title)
+        # ---- right: one tabbed side pane (detail / preview / address).
+        # Three always-visible text panes made the center unusable.
+        side = QWidget()
+        side.setMinimumWidth(320)
+        side_layout = QVBoxLayout(side)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setSpacing(6)
+        self.side_tabs = QTabWidget()
+        self.side_tabs.setDocumentMode(True)
+
+        detail_tab = QWidget()
+        detail_layout = QVBoxLayout(detail_tab)
+        detail_layout.setContentsMargins(6, 6, 6, 6)
         self.detail = QTextEdit(readOnly=True)
         self.detail.setPlainText(
             "左のツリー、区画マップ、表の項目を選ぶと、"
             "判定・番地・根拠・次の一手を表示する")
-        right_layout.addWidget(self.detail, stretch=2)
-        main_splitter.addWidget(right)
+        detail_layout.addWidget(self.detail)
+        self.side_tabs.addTab(detail_tab, "詳細")
 
-        # ---- far right: address inspector (content + hex diff) ----
-        inspector = QWidget()
-        inspector.setMinimumWidth(300)
-        inspector_layout = QVBoxLayout(inspector)
-        inspector_layout.setContentsMargins(0, 0, 0, 0)
+        preview_tab = QWidget()
+        preview_layout = QVBoxLayout(preview_tab)
+        preview_layout.setContentsMargins(6, 6, 6, 6)
+        preview_layout.addWidget(self._hint_label(
+            "合成すると何が変わるかの要約。保存される内容と同じ計算です。"))
+        self.preview = QTextEdit(readOnly=True)
+        self.preview.setFont(QFont("monospace", 9))
+        preview_layout.addWidget(self.preview)
+        self.side_tabs.addTab(preview_tab, "置き換え前後")
+
+        inspector_tab = QWidget()
+        inspector_layout = QVBoxLayout(inspector_tab)
+        inspector_layout.setContentsMargins(6, 6, 6, 6)
         inspector_layout.setSpacing(6)
-        inspector_title = QLabel("アドレス詳細 / 差分")
-        inspector_title.setFont(QFont("", -1, QFont.Weight.Bold))
-        inspector_layout.addWidget(inspector_title)
         addr_row = QHBoxLayout()
         self.inspector_addr_edit = QLineEdit()
-        self.inspector_addr_edit.setPlaceholderText("0x00700000")
+        self.inspector_addr_edit.setPlaceholderText("番地 0x00700000")
         self.inspector_addr_edit.setFont(QFont("monospace"))
         self.inspector_addr_edit.returnPressed.connect(
             self.on_inspector_go)
@@ -711,10 +781,7 @@ class MainWindow(QMainWindow):
         diff_row.addWidget(self.next_diff_btn)
         inspector_layout.addLayout(diff_row)
         self.inspector_legend = QLabel(
-            "16進の見方: 変化した16バイト行だけ『< 置換前』と"
-            "『> 置換後』の2行で表示。赤=置換前にあった値 / "
-            "緑=置換後の値 / 黄=選択中の番地 / **=保護範囲（マスク）。"
-            "変化しない行は1行だけ表示します。")
+            "赤=置換前 / 緑=置換後 / 黄=選択中の番地 / **=保護範囲")
         self.inspector_legend.setWordWrap(True)
         self.inspector_legend.setStyleSheet("color: gray;")
         inspector_layout.addWidget(self.inspector_legend)
@@ -727,13 +794,15 @@ class MainWindow(QMainWindow):
         self.inspector_hex.setFont(QFont("monospace", 8))
         self.inspector_hex.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
         inspector_layout.addWidget(self.inspector_hex, stretch=3)
-        main_splitter.addWidget(inspector)
+        self.side_tabs.addTab(inspector_tab, "アドレス・差分")
 
-        main_splitter.setSizes([240, 700, 300, 400])
+        side_layout.addWidget(self.side_tabs)
+        main_splitter.addWidget(side)
+
+        main_splitter.setSizes([240, 780, 400])
         main_splitter.setStretchFactor(0, 0)
         main_splitter.setStretchFactor(1, 1)
         main_splitter.setStretchFactor(2, 0)
-        main_splitter.setStretchFactor(3, 0)
         layout.addWidget(main_splitter, stretch=1)
 
         self._preview_timer = QTimer(self)
@@ -758,10 +827,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------- tools
     def _start_tools_setup(self) -> None:
         if tools_setup.tools_ready():
-            self.tools_status.setText(
-                f"外部ツール: 準備完了（UEFIExtract "
-                f"{tools_setup.UEFIEXTRACT_VERSION} / BIOSUtilities固定版 / "
-                f"7-Zip {tools_setup.SEVENZIP_VERSION} / .venv）")
+            self.tools_status.setText("外部ツール: 準備完了")
+            self.tools_status.setToolTip(
+                f"UEFIExtract {tools_setup.UEFIEXTRACT_VERSION} / "
+                "BIOSUtilities固定版 / "
+                f"7-Zip {tools_setup.SEVENZIP_VERSION} / .venv")
             return
         self.tools_status.setText("外部ツール: 取得中…（tools/ と .venv を用意）")
         self.tools_retry_btn.setVisible(False)
@@ -776,10 +846,7 @@ class MainWindow(QMainWindow):
 
     def _tools_done(self, _result) -> None:
         self.progress.setVisible(False)
-        self.tools_status.setText(
-            f"外部ツール: 準備完了（UEFIExtract "
-            f"{tools_setup.UEFIEXTRACT_VERSION} / BIOSUtilities固定版 / "
-                f"7-Zip {tools_setup.SEVENZIP_VERSION} / .venv）")
+        self.tools_status.setText("外部ツール: 準備完了")
 
     def _tools_failed(self, message: str) -> None:
         self.progress.setVisible(False)
@@ -811,17 +878,17 @@ class MainWindow(QMainWindow):
             return
         if self.diagnosis is not None:
             self.center_tabs.setTabText(
-                0, f"診断結果（{self.diag_table.rowCount()}件）")
+                0, f"診断（{self.diag_table.rowCount()}件）")
         else:
-            self.center_tabs.setTabText(0, "診断結果")
+            self.center_tabs.setTabText(0, "診断")
         if self.analysis is not None:
             self.center_tabs.setTabText(
-                1, f"比較・置き換え（{len(self.analysis.segments)}件）")
+                1, f"置き換えを選ぶ（{len(self.analysis.segments)}件）")
             self.center_tabs.setTabText(
-                2, f"個体情報の保護（{len(self.analysis.protected)}件）")
+                2, f"個体情報（{len(self.analysis.protected)}件）")
         else:
-            self.center_tabs.setTabText(1, "比較・置き換え")
-            self.center_tabs.setTabText(2, "個体情報の保護")
+            self.center_tabs.setTabText(1, "置き換えを選ぶ")
+            self.center_tabs.setTabText(2, "個体情報")
         if self.hidden_result is not None:
             self.center_tabs.setTabText(
                 3, f"隠し設定（{len(self.hidden_result.items)}件）")
@@ -1732,7 +1799,7 @@ class MainWindow(QMainWindow):
         self._analysis_key = None
         self._auto_analysis_key = None
         self.output_path = None
-        self.file_info.setText("ダンプを開いてください")
+        self.file_info.setText("ダンプ未選択")
         self.conclusion.setText("結論: 診断中…" if self.dump_edit.text().strip()
                                 else "結論: ダンプ未選択")
         self.region_map.set_items([])
@@ -1799,10 +1866,10 @@ class MainWindow(QMainWindow):
                     "展開済みのBIOSファイルや公式フルイメージを選び直してください")
         elif not self.build_btn.isEnabled():
             text = ("次: 置き換える区画が選ばれていません。"
-                    "「比較・置き換え」タブの「推奨を選び直す」か、"
+                    "「置き換えを選ぶ」タブの「推奨を選び直す」か、"
                     "表のチェックを付けてください")
         else:
-            text = ("次: 右の「置き換え前／後」と起動チェックを確認して、"
+            text = ("次: 右の「置き換え前後」タブと起動チェックを確認して、"
                     "4. 合成を保存")
             nxt = self.build_btn
         self.next_step.setText(text)
@@ -1986,7 +2053,6 @@ class MainWindow(QMainWindow):
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             work = work.with_name(work.name + "_" + stamp)
         tool = self.biosutil_edit.text().strip() or None
-        self.log_box.setChecked(True)
         self.say(f"展開先: {work}")
         self._run(lambda cancel, progress: bb.run_biosutilities(
                       official, work, tool, cancel_event=cancel,
@@ -2247,10 +2313,10 @@ class MainWindow(QMainWindow):
         a = self.analysis
         if not a:
             self.build_btn.setEnabled(False)
-            self.build_reason.setText(
-                "合成ファイルを保存できない理由: まだ比較・解析していない")
+            self.build_reason.setVisible(False)
             self._update_next_step()
             return
+        self.build_reason.setVisible(True)
         if not a.synthesizable:
             self.build_btn.setEnabled(False)
             self.build_reason.setText(
@@ -2398,7 +2464,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "未選択",
                                 "ダンプファイルを先に開いてください")
             return
-        self.log_box.setChecked(True)
         self.say(f"隠し設定を検出中: {Path(dump).name}")
         self._run(
             lambda _cancel, progress: (
@@ -2481,6 +2546,16 @@ class MainWindow(QMainWindow):
                    "Tiano圧縮やベンダ独自形式の可能性がある"))
         self.hidden_prepare_btn.setEnabled(bool(result.items))
 
+    def _on_center_tab_changed(self, index: int) -> None:
+        # The synthesis workflow header is irrelevant on the
+        # hidden-settings tab; hiding it gives the table room.
+        show = index != 3
+        for widget in self._synth_header:
+            if widget is self.build_reason and self.analysis is None:
+                widget.setVisible(False)
+            else:
+                widget.setVisible(show)
+
     def _hidden_header_clicked(self, col: int) -> None:
         if not self.hidden_table.isSortingEnabled():
             self.hidden_table.setSortingEnabled(True)
@@ -2550,6 +2625,10 @@ class MainWindow(QMainWindow):
         self.set_inspector(item.module_offset,
                            f"隠し設定: {item.prompt or item.module_name}")
         self.detail.setPlainText(hset.format_item_report(item))
+        self.side_tabs.setCurrentIndex(0)
+        self.hidden_selected_label.setText(
+            f"選択中: {item.prompt or '（項目名なし）'}"
+            f"　[{item.display_state} / 変更時の危険度 {item.risk}]")
         self.hidden_prepare_btn.setEnabled(True)
         want = (hset.MODE_HIDE if item.display_state in (
                     hset.DISPLAY_VISIBLE, hset.DISPLAY_DISABLED,
@@ -2559,6 +2638,8 @@ class MainWindow(QMainWindow):
         if idx >= 0 and self.hidden_mode.currentData() in (
                 hset.MODE_SHOW, hset.MODE_HIDE):
             self.hidden_mode.setCurrentIndex(idx)
+        self.hidden_value_edit.setEnabled(
+            self.hidden_mode.currentData() == hset.MODE_VALUE)
 
     def on_prepare_hidden(self) -> None:
         item = self._selected_hidden_item()
