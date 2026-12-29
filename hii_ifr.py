@@ -1486,7 +1486,7 @@ def _parse_hii_package_list(blob: bytes, off: int,
             return None
         if ptype == HII_PKG_FORMS:
             data = blob[pos + 4:pos + plen]
-            if len(data) < 4 or data[0] != OP_FORM_SET:
+            if len(data) < 4 or data[0] not in (OP_FORM_SET, 0x0F):
                 return None
             has_forms = True
         elif ptype == HII_PKG_STRINGS:
@@ -1786,6 +1786,19 @@ def scan_hii(image: bytes, run_uefiextract: bool = False) -> HiiScan:
                 scan.warnings.append(
                     "イメージ全体の走査でHIIを検出した（検出のみ・"
                     "表示パッチは不可）")
+    if not scan.docs:
+        leaves = [leaf for ffs in scan.files for leaf in ffs.leaves()]
+        kinds: dict[str, int] = {}
+        for leaf in leaves:
+            kinds[leaf.leaf_kind or "?"] = kinds.get(leaf.leaf_kind or "?", 0) + 1
+        ui_names = [ffs.ui_name for ffs in scan.files if ffs.ui_name]
+        setup_like = [n for n in ui_names
+                      if "setup" in n.lower() or "hii" in n.lower()
+                      or "form" in n.lower()]
+        scan.warnings.append(
+            f"走査内訳: FFSファイル{len(scan.files)}件 "
+            f"リーフ{len(leaves)}件 {kinds} "
+            f"UI名{len(ui_names)}件 setup系={setup_like[:8]}")
     seen: set[str] = set()
     scan.warnings = [w for w in scan.warnings
                      if not (w in seen or seen.add(w))]
