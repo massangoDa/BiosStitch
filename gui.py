@@ -1018,6 +1018,20 @@ class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
                 out.append(None)
         return tuple(out)
 
+    def _fields_match_analysis(self, a: bb.Analysis) -> bool:
+        """True when the path fields still name the analyzed files.
+
+        Changing a field after analysis clears the analysis, but a
+        field changed *while* an analysis job was running cannot clear
+        a result that does not exist yet -- the finishing job must not
+        install its now-stale result over the new field values, or the
+        displayed official file and the synthesized one would differ.
+        """
+        dump = self.dump_edit.text().strip()
+        official = self.official_edit.text().strip()
+        return self._source_key(dump, official) == \
+            self._source_key(a.dump_path, a.official_path)
+
     def _on_dump_changed(self, _text=None) -> None:
         self._refresh_tree()
         self._schedule_preview()
@@ -1270,6 +1284,16 @@ class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
                   self._diagnosed, label="診断中")
 
     def _diagnosed(self, d: dg.Diagnosis) -> None:
+        dump = self.dump_edit.text().strip()
+        if self._source_key(dump, "")[0] != self._source_key(d.path, "")[0]:
+            # Dump field changed while diagnosing: do not install a
+            # diagnosis for a file that is no longer displayed.
+            self.say("診断中にダンプ選択が変わったので、この診断結果は"
+                     "破棄した（表示中のダンプで診断し直す）")
+            self._auto_diag_key = None
+            self._schedule_auto_diagnose()
+            self._update_next_step()
+            return
         self.diagnosis = d
         self.file_info.setText(
             f"{Path(d.path).name}  {bb.fmt_size(d.size)}  SHA-256 {d.sha256}")
@@ -1509,6 +1533,17 @@ class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
                   self._analyzed, label="比較・解析中")
 
     def _analyzed(self, a: bb.Analysis) -> None:
+        if not self._fields_match_analysis(a):
+            # The dump/official field changed while this job ran; the
+            # result no longer matches what is displayed.  Drop it and
+            # let the auto-analyze flow redo it for the current fields.
+            self.say("解析中にファイル選択が変わったので、この解析結果は"
+                     "破棄した（表示中のファイルで解析し直す）")
+            self._clear_analysis()
+            if self.diagnosis is not None:
+                self._schedule_auto_analyze()
+            self._update_next_step()
+            return
         self.analysis = a
         self.output_path = None
         self._analysis_key = self._source_key(a.dump_path, a.official_path)
@@ -1577,7 +1612,11 @@ class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
             check.setData(Qt.ItemDataRole.UserRole, s)
             check.setCheckState(Qt.CheckState.Checked if s.replace
                                 else Qt.CheckState.Unchecked)
-            has_children = s.kind == "region" and any(
+            # Region and slice rows with FV/gap children are parents:
+            # the child checkboxes decide, the parent row itself is
+            # display-only (a slice crossing an FV must not count as
+            # one replaced segment while its children replace nothing).
+            has_children = s.kind in ("region", "slice") and any(
                 c.kind in ("fv", "gap") and s.dump_offset <= c.dump_offset
                 < s.dump_offset + s.size for c in a.segments)
             if has_children:
@@ -1675,7 +1714,9 @@ class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
         self._filling = True
         try:
             for _row, seg, item in rows:
-                has_children = seg.kind == "region" and any(
+                # Parent rows (region/slice with FV/gap children) are
+                # derived from their children and never replace alone.
+                has_children = seg.kind in ("region", "slice") and any(
                     seg.dump_offset <= c.dump_offset
                     < seg.dump_offset + seg.size for c in fv_children)
                 if has_children:
@@ -1736,12 +1777,27 @@ class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
         a = self.analysis
         if not a:
             return
+        if not self._fields_match_analysis(a):
+            # Displayed files no longer match the analysis (defense in
+            # depth; field changes normally clear the analysis first).
+            self._clear_analysis()
+            QMessageBox.warning(
+                self, "解析し直しが必要",
+                "表示中のダンプ／公式ファイルが解析対象と違うので、"
+                "解析結果を破棄した。もう一度「3. 比較・解析」を実行してほしい")
+            return
         chosen = self._selected_replacements()
         try:
             preview_out, _checks = bb.build_output_bytes(a)
             boot_checks = dg.verify_bootability(preview_out)
         except ValueError as e:
             QMessageBox.critical(self, "合成できない", str(e))
+            return
+        if bb.sha256(preview_out) == a.dump_sha256:
+            QMessageBox.warning(
+                self, "変わらない",
+                "合成結果がダンプと同一（実質置き換わる範囲が無い）ので"
+                "保存しない。置き換える区画のチェックを確認してほしい")
             return
         risky = [s.name.strip() for s in chosen
                  if s.protected and s.kind == "region"]

@@ -1,4 +1,4 @@
-# BiosStitch v0.22.6
+# BiosStitch v0.22.7
 
 BIOSチップのダンプと公式ファイルから、書き込み用イメージを合成するGUI専用ツール。
 入口は `gui.py`。

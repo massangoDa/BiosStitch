@@ -1103,6 +1103,67 @@ def find_protected(dump: bytes, official: bytes,
 
 # ---------------------------------------------------------------- analysis
 
+# Vendor containers must be extracted first.  Their size can coincide
+# with a region (or the whole dump), so this check has to win over
+# every size-based placement below.
+CONTAINER_SUFFIXES = (".exe", ".rcv", ".cap", ".cab")
+
+
+def _exact_region_content(region: Region, dump: bytes, official: bytes,
+                          dump_fvs: list[Fv],
+                          official_fvs: list[Fv]) -> tuple[str | None, bool]:
+    """Content check for a size-only exact-region match.
+
+    Returns (mismatch_reason, corroborated).  Size alone does not prove
+    placement: an ME file whose size happens to equal the BIOS region
+    must not be judged "BIOS region only", and vice versa.  When the
+    dump side carries a recognisable structure (UEFI FVs in BIOS, $FPT
+    in ME, IFD signature in Descriptor, GbE NVM checksum), the official
+    file must carry the same kind of structure; a contradicting
+    structure (ME $FPT with no FV, FV with no $FPT) is a mismatch.
+    `corroborated` is True only when such a structure actually matched,
+    so uncorroborated size-only matches get 中 confidence, not 高.
+    """
+    dump_slice = dump[region.base:region.end]
+    off_has_fv = bool(official_fvs)
+    dump_has_fv = any(region.base <= fv.offset < region.end
+                      for fv in dump_fvs)
+    # $FPT/$CPD sit near the start of an ME region/file.
+    off_has_fpt = b"$FPT" in official[:0x10000] \
+        or b"$CPD" in official[:0x10000]
+    dump_has_fpt = b"$FPT" in dump_slice[:0x10000] \
+        or b"$CPD" in dump_slice[:0x10000]
+    if region.name == "Descriptor":
+        if official[0x10:0x14] != IFD_SIGNATURE:
+            return ("Descriptorサイズと一致するが、Flash Descriptor署名が無い"
+                    "のでDescriptorとは判定しない"), False
+        return None, True
+    if region.name == "GbE":
+        if gbe_nvm_checksum_valid(dump_slice) \
+                and not gbe_nvm_checksum_valid(official):
+            return ("GbEサイズと一致するが、GbE NVMチェックサムが合わない"
+                    "のでGbEとは判定しない"), False
+        return None, gbe_nvm_checksum_valid(official)
+    if region.name == "BIOS":
+        if off_has_fpt and not off_has_fv:
+            return ("BIOS regionサイズと一致するが、中身はME（$FPTあり・"
+                    "UEFI FVなし）なのでBIOS regionとは判定しない"), False
+        if dump_has_fv and not off_has_fv:
+            return ("BIOS regionサイズと一致するが、ダンプのBIOS regionに"
+                    "あるUEFI FVが公式側に無いのでBIOS regionとは"
+                    "判定しない"), False
+        return None, off_has_fv
+    if region.name == "ME/CSME":
+        if off_has_fv and not off_has_fpt:
+            return ("ME regionサイズと一致するが、中身はBIOS（UEFI FVあり・"
+                    "$FPTなし）なのでME regionとは判定しない"), False
+        if dump_has_fpt and not off_has_fpt:
+            return ("ME regionサイズと一致するが、ダンプのME regionにある"
+                    "$FPTが公式側に無いのでME regionとは判定しない"), False
+        return None, off_has_fpt
+    return None, False
+
+
 def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
     dump = Path(dump_path).read_bytes()
     official = Path(official_path).read_bytes()
@@ -1137,45 +1198,118 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
     official_delta: int | None = None   # dump_offset - official_offset
     mapped: list[tuple[Region, int]] = []  # (dump region, official offset)
     generic_proven: list[tuple[int, int, int]] = []  # (dump, official, size)
+    is_container = Path(official_path).suffix.lower() in CONTAINER_SUFFIXES
 
-    if a.official_regions and len(official) == len(dump):
-        a.classification = "フルSPIイメージ"
-        a.confidence = "高"
-        a.reasons.append(f"公式側にもFlash Descriptorがあり、サイズがダンプと一致"
-                         f" ({fmt_size(len(dump))})")
+    if is_container:
+        # Container detection beats every size match: a .rcv/.exe/.cap
+        # whose size coincides with a region is still a container.
+        a.classification = "コンテナ（展開が必要）"
+        a.confidence = "低"
+        a.reasons.append(
+            "公式ファイルはコンテナ形式（"
+            + Path(official_path).suffix.lower()
+            + "）なので、サイズが区画と一致してもそのままでは配置できない。"
+            "BIOSUtilitiesで展開してから再解析する")
+    elif a.official_regions and len(official) == len(dump):
         official_by_name = {r.name: r for r in a.official_regions}
-        mapped = []
-        mismatched = []
+        dump_by_name = {r.name: r for r in a.dump_regions}
+        unmapped = []      # missing in official, or size differs
+        layout_diff = []   # unmapped, base differs, or official-only
         for r in a.dump_regions:
             o = official_by_name.get(r.name)
-            if o is not None and o.size == r.size:
-                mapped.append((r, o.base))
-            else:
-                mismatched.append(r.name)
+            if o is None or o.size != r.size:
+                unmapped.append(r.name)
+                layout_diff.append(r.name)
+            elif o.base != r.base:
+                layout_diff.append(r.name)
+        layout_diff += [r.name for r in a.official_regions
+                        if r.name not in dump_by_name]
         official_bios = official_by_name.get("BIOS")
-        if bios_region and official_bios \
-                and official_bios.size == bios_region.size:
-            official_delta = bios_region.base - official_bios.base
-        else:
-            official_delta = None
-        if mismatched:
+        bios_mapped = bool(bios_region and official_bios
+                           and official_bios.size == bios_region.size)
+        # A full image whose BIOS region has no UEFI FV while the dump
+        # BIOS does is not the same kind of image, whatever its size.
+        if bios_mapped and bios_region is not None \
+                and official_bios is not None:
+            dump_bios_fv = any(bios_region.base <= fv.offset < bios_region.end
+                               for fv in a.dump_fvs)
+            off_bios_fv = any(
+                official_bios.base <= fv.offset < official_bios.end
+                for fv in a.official_fvs)
+            if dump_bios_fv and not off_bios_fv:
+                bios_mapped = False
+                a.reasons.append(
+                    "公式側BIOS regionにUEFI FVが無く、ダンプのBIOS regionと"
+                    "中身の種類が違う")
+        if not bios_mapped:
+            # Different region layout (e.g. another board's full image):
+            # same total size + an IFD does not prove placement.  In
+            # particular Descriptor/ME/GbE must not become replaceable
+            # just because their sizes happen to match.  Only the
+            # FV-level proof below may still establish placement.
+            a.classification = "フルSPIイメージ（区画配置がダンプと違う）"
+            a.confidence = "低"
             a.reasons.append(
-                "公式側の区画のサイズ/配置がダンプと一部違う（"
-                + ", ".join(mismatched) + "）。サイズが一致する区画だけを対応付ける")
-        a.synthesizable = bool(mapped)
+                f"公式側にもFlash Descriptorがありサイズも一致する"
+                f" ({fmt_size(len(dump))}) が、BIOS regionのサイズ/配置が"
+                "ダンプと違う（違う区画: "
+                + (", ".join(layout_diff) or "BIOS")
+                + "）。別機種・別構成のフルイメージの可能性があり、"
+                "区画単位では配置を証明できないので合成しない")
+            mapped = []
+            official_delta = None
+            a.synthesizable = False
+        else:
+            assert bios_region is not None and official_bios is not None
+            a.classification = "フルSPIイメージ"
+            # 高 only when the whole layout matches; a partially
+            # different layout maps only the size-matching regions.
+            a.confidence = "高" if not layout_diff else "中"
+            a.reasons.append(
+                f"公式側にもFlash Descriptorがあり、サイズがダンプと一致"
+                f" ({fmt_size(len(dump))})")
+            mapped = [(r, official_by_name[r.name].base)
+                      for r in a.dump_regions
+                      if r.name in official_by_name
+                      and official_by_name[r.name].size == r.size]
+            official_delta = bios_region.base - official_bios.base
+            if layout_diff:
+                a.reasons.append(
+                    "公式側の区画配置がダンプと一部違う（"
+                    + ", ".join(layout_diff)
+                    + "）。サイズが一致する区画だけを対応付け、"
+                    "違う区画はダンプのまま保持する（確度は中）")
+            a.synthesizable = True
     else:
-        # Exact region-size match (BIOS region only / ME only, the common case).
+        # Exact region-size match (BIOS region only / ME only, the
+        # common case) -- but only when the content is the same kind
+        # of region.  Several regions can share a size, so try every
+        # candidate in preference order and take the first whose
+        # content does not contradict it.
         exact = [r for r in a.dump_regions if r.size == len(official)]
-        # Prefer BIOS, then ME, when several regions share a size.
         exact.sort(key=lambda r: {"BIOS": 0, "ME/CSME": 1}.get(r.name, 2))
-        if exact:
-            r = exact[0]
+        chosen_exact = None
+        exact_corroborated = False
+        for r in exact:
+            mismatch, corroborated = _exact_region_content(
+                r, dump, official, a.dump_fvs, a.official_fvs)
+            if mismatch is None:
+                chosen_exact = r
+                exact_corroborated = corroborated
+                break
+            a.reasons.append(mismatch)
+        if chosen_exact is not None:
+            r = chosen_exact
             a.classification = f"{r.name} regionのみ（フル）"
-            a.confidence = "高"
+            a.confidence = "高" if exact_corroborated else "中"
             a.reasons.append(f"公式サイズ {fmt_size(len(official))} がダンプの"
                              f"{r.name} region ({hex(r.base)}+{fmt_size(r.size)}) と一致")
             if a.official_fvs:
                 a.reasons.append(f"公式側にUEFI FVを{len(a.official_fvs)}個検出")
+            if not exact_corroborated:
+                a.reasons.append(
+                    "中身の構造では裏付けが取れていない（サイズ一致のみ）"
+                    "ので確度は中")
             official_delta = r.base
             mapped = [(r, 0)]
             a.synthesizable = True
@@ -1219,19 +1353,18 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
                     "配置を証明できなかった。末尾FF省略なら終端合わせだが、"
                     "推測では合成しない。BIOSUtilitiesの展開結果か、"
                     "regionサイズちょうどのファイルを用意してほしい")
-            elif Path(official_path).suffix.lower() in (".exe", ".rcv", ".cap", ".cab"):
-                a.classification = "コンテナ（展開が必要）"
-                a.reasons.append("そのままではregionとして配置できない。"
-                                 "BIOSUtilitiesで展開してから再解析する")
             else:
-                a.reasons.append("サイズ一致もブロック照合も成立せず、配置を特定できない")
+                a.reasons.append("配置を特定できない（サイズ一致は中身の"
+                                 "種類が合わないか、一致自体が無い。"
+                                 "ブロック照合も成立しなかった）")
 
     # Generic FV-level proof (AMD / partial official files): when the
     # IFD/region-size and 4KiB-block paths above cannot establish a
     # placement, match FVs by their FFS file-GUID sets instead.  Only the
     # individually proven FV ranges may be replaced; everything else in
-    # the dump stays untouched.
-    if not a.synthesizable:
+    # the dump stays untouched.  Containers are excluded: they must be
+    # extracted first, not mined for embedded FVs.
+    if not a.synthesizable and not is_container:
         proof = map_layout.map_layout(official, dump)
         candidates: list[tuple[int, int, int]] = []
         if proof.get("proven"):
@@ -1451,6 +1584,26 @@ def analyze(dump_path: str | Path, official_path: str | Path) -> Analysis:
                 note=("FV内のFFSファイルGUID集合の一致と同一差分のFV数から"
                       "配置を証明。このFV以外はダンプのまま"),
                 recommend_replace=gen_want, diff_bytes=n_diff))
+    # A slice that contains FV/gap children is a parent row like a
+    # region: the child checkboxes decide synthesis, the slice row
+    # itself never replaces.  Without this, a slice crossing an FV
+    # (change only in the part outside the fully-contained children,
+    # children identical/identity) was recommended and counted as one
+    # replaced segment while the output stayed byte-identical to the
+    # dump.  Parts of the slice outside any child (e.g. half of a
+    # crossed FV) are kept from the dump.
+    fv_gap_children = [s for s in a.segments if s.kind in ("fv", "gap")]
+    for seg in a.segments:
+        if seg.kind != "slice":
+            continue
+        if any(seg.dump_offset <= c.dump_offset
+               < seg.dump_offset + seg.size for c in fv_gap_children):
+            seg.replace = False
+            seg.recommend_replace = False
+            seg.recommendation = "子行（FV/ギャップ）のチェックで決まる"
+            seg.note = (seg.note + " / スライス行自体は置き換えない。"
+                        "子行で選んだ範囲だけ公式側になり、"
+                        "FVを跨ぐ部分はダンプのまま保持する").strip(" /")
     a.segments.sort(key=lambda s: (s.dump_offset, 0 if s.kind == "region" else 1))
     return a
 
@@ -1525,22 +1678,22 @@ def build_output_bytes(analysis: Analysis, dump: bytes | None = None,
                              f"0x{src_off:x}+0x{size:x} > {len(official):#x}")
         out[off:off + size] = official[src_off:src_off + size]
 
-    # Children decide: when FV sub-rows exist inside a region, the
-    # parent region row is display-only and never replaces by itself.
+    # Children decide: when FV/gap sub-rows exist inside a region or
+    # slice, the parent row is display-only and never replaces by
+    # itself -- not even as a "base layer" under the children.  A base
+    # copy would also overwrite the parts no child covers (half of an
+    # FV crossed by a slice, an FV with no official counterpart),
+    # which no checkbox selected.  Gap children already cover the
+    # non-FV parts (boot block etc.) as their own selectable rows, so
+    # copying only the checked children loses nothing.
     fv_children = [seg for seg in analysis.segments
                    if seg.kind in ("fv", "gap")]
     def has_children(seg):
         return any(seg.dump_offset <= c.dump_offset < seg.dump_offset + seg.size
                    for c in fv_children)
     for seg in analysis.segments:
-        # Parent with FV children: base layer follows the children.
-        # If any child is replaced, non-FV parts (boot block etc.) come
-        # from official, then kept children are restored below.
-        child_replaced = any(
-            c.replace and seg.dump_offset <= c.dump_offset
-            < seg.dump_offset + seg.size for c in fv_children)
         if seg.kind in ("region", "slice") and seg.official_offset is not None \
-                and (child_replaced if has_children(seg) else seg.replace):
+                and not has_children(seg) and seg.replace:
             copy_into(seg.dump_offset, seg.size, seg.official_offset,
                       seg.name.strip())
             checks.append(f"置換: {seg.name} {hex(seg.dump_offset)}+{fmt_size(seg.size)}")
@@ -1645,6 +1798,15 @@ def synthesize(analysis: Analysis, output_path: str | Path,
                uefiextract_path: str | None = None,
                cancel_event=None, progress=None) -> BuildResult:
     out, checks = build_output_bytes(analysis)
+    if sha256(bytes(out)) == analysis.dump_sha256:
+        # Nothing actually changed (no effective replacement, or the
+        # only differences were protected identity data restored from
+        # the dump).  Saving that as a "repaired" image would claim a
+        # replacement that did not happen.  build_output_bytes() stays
+        # usable for the preview, which shows the identical result.
+        raise ValueError(
+            "合成結果がダンプと同一（実質置き換わる範囲が無い）ので"
+            "保存しない。置き換える区画のチェックを確認してほしい")
     output_path = Path(output_path)
     if output_path.resolve() in (Path(analysis.dump_path).resolve(),
                                  Path(analysis.official_path).resolve()):
