@@ -529,6 +529,11 @@ class MainWindow(QMainWindow):
         prot_layout.addWidget(self._hint_label(
             "チェックした範囲は合成時にダンプの値へ戻します。"
             "通常は全てチェックのまま。"))
+        self.prot_show_values = QCheckBox(
+            "値を表示する（キー・シリアル等の実値。画面表示のみで"
+            "ログやレポートには出ない）")
+        self.prot_show_values.toggled.connect(self._refresh_prot_values)
+        prot_layout.addWidget(self.prot_show_values)
         self.prot_table = self._table(
             ["保護する", "種類", "番地", "サイズ", "確度", "プレビュー"])
         self._set_header_tooltips(self.prot_table, {
@@ -2014,7 +2019,7 @@ class MainWindow(QMainWindow):
             self.prot_table.setItem(row, 0, check)
             for col, v in enumerate(
                     [p.kind, f"0x{p.offset:08x}", f"{p.size} B",
-                     p.confidence, p.preview], start=1):
+                     p.confidence, self._prot_preview(p)], start=1):
                 item = QTableWidgetItem(v)
                 item.setData(Qt.ItemDataRole.UserRole, p)
                 if col == 2:
@@ -2023,6 +2028,37 @@ class MainWindow(QMainWindow):
                     item.setToolTip(p.note)
                 self.prot_table.setItem(row, col, item)
         self.prot_table.setSortingEnabled(True)
+
+    def _prot_preview(self, p) -> str:
+        if not getattr(self, "prot_show_values", None) \
+                or not self.prot_show_values.isChecked() or p.size > 128:
+            return p.preview
+        dump = self.dump_edit.text().strip()
+        if not dump or not Path(dump).is_file():
+            return p.preview
+        try:
+            with open(dump, "rb") as fh:
+                fh.seek(p.offset)
+                raw = fh.read(p.size)
+        except OSError:
+            return p.preview
+        for enc in ("ascii", "utf-16le"):
+            try:
+                text = raw.decode(enc).strip("\x00 \xff")
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if text and all(0x20 <= ord(c) < 0x7F for c in text):
+                return text
+        return p.preview
+
+    def _refresh_prot_values(self) -> None:
+        for row in range(self.prot_table.rowCount()):
+            item = self.prot_table.item(row, 5)
+            if item is None:
+                continue
+            p = item.data(Qt.ItemDataRole.UserRole)
+            if p is not None:
+                item.setText(self._prot_preview(p))
 
     def _fill_findings(self) -> None:
         if not self.diagnosis:
