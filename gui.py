@@ -2031,7 +2031,11 @@ class MainWindow(QMainWindow):
 
     def _prot_preview(self, p) -> str:
         if not getattr(self, "prot_show_values", None) \
-                or not self.prot_show_values.isChecked() or p.size > 128:
+                or not self.prot_show_values.isChecked():
+            return p.preview
+        if getattr(p, "display_value", ""):
+            return p.display_value
+        if p.size > 128:
             return p.preview
         dump = self.dump_edit.text().strip()
         if not dump or not Path(dump).is_file():

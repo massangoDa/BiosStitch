@@ -144,6 +144,8 @@ class ProtectedRange:
     # Whole FFS file range: transplanted byte-for-byte even when the
     # containing FV is replaced, so the file's own checksum stays valid.
     file_level: bool = False
+    # Decoded value for GUI display only (never logged/reported).
+    display_value: str = field(default="", repr=False)
 
 
 @dataclass
@@ -707,7 +709,8 @@ def find_protected(dump: bytes, official: bytes,
             return d_pos - official_delta
         return None
 
-    def add(kind, off, size, conf, preview, note="", file_level=False):
+    def add(kind, off, size, conf, preview, note="", file_level=False,
+            display_value=""):
         if off < 0 or size <= 0 or off + size > len(dump):
             return
         # Old bytes inside a Boot Guard measured range would break the
@@ -722,7 +725,7 @@ def find_protected(dump: bytes, official: bytes,
         out[:] = [p for p in out
                   if not (off <= p.offset and p.offset + p.size <= off + size)]
         out.append(ProtectedRange(kind, off, size, conf, preview, True, note,
-                                  file_level))
+                                  file_level, display_value))
 
     # GbE MAC (first 6 bytes of the GbE region, plus the usual mirror).
     for r in regions:
@@ -802,6 +805,31 @@ def find_protected(dump: bytes, official: bytes,
         add("Lenovo LENV（個体情報/OA3キー）", off, size, "高",
             "LENV ****",
             "XOR難読化された個体情報とWindowsキー。LDBG/LENVブロックごと保持")
+        # Decode LENV entries (XOR body) and surface the OA3 key and
+        # serial-like strings individually, masked by default.
+        for blk in range(off, off + size, _LENV_BLOCK_SIZE):
+            if dump[blk:blk + 4] != b"LENV" \
+                    or not _lenv_block_valid(dump, blk):
+                continue
+            _m, _gen, count, _acc, xkey, _chk = struct.unpack_from(
+                "<4sIIBBH", dump, blk)
+            body = bytes(b ^ xkey
+                         for b in dump[blk + 0x10:blk + _LENV_BLOCK_SIZE])
+            p = 0
+            for _i in range(count):
+                if p + 0x18 > len(body):
+                    break
+                dsize = struct.unpack_from("<I", body, p + 0x10)[0]
+                payload = body[p + 0x18:p + 0x18 + dsize]
+                for m in KEY_RE.finditer(payload):
+                    token = m.group(0).decode()
+                    if any(c.isdigit() for c in token):
+                        add("Windowsキー（LENV内）",
+                            blk + 0x10 + p + 0x18 + m.start(), len(token),
+                            "高", mask(token),
+                            f"LENVエントリ内（XOR 0x{xkey:02x} で難読化）",
+                            display_value=token)
+                p += 0x18 + dsize
 
     # Phoenix EVSA variable stores holding OA3 license / identity variables.
     evsa_files_done: set[tuple[int, int]] = set()

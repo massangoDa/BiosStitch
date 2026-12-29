@@ -718,7 +718,10 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
 
 
 def diagnosis_to_json(d: Diagnosis) -> str:
-    return json.dumps(asdict(d), ensure_ascii=False, indent=2)
+    obj = asdict(d)
+    for p in obj.get("protected", []):
+        p.pop("display_value", None)
+    return json.dumps(obj, ensure_ascii=False, indent=2)
 
 
 def format_diagnosis(d: Diagnosis) -> str:
