@@ -604,11 +604,13 @@ class MainWindow(QMainWindow):
             "項目名": "HIIのPrompt文字列（優先言語）。理由・根拠・変数は右の詳細に出る",
         })
         header = self.hidden_table.horizontalHeader()
-        for col in (0, 1):
+        for col in (0, 1, 2):
             header.setSectionResizeMode(
                 col, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         header.setStretchLastSection(False)
+        self.hidden_table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.hidden_table.setWordWrap(True)
         self.hidden_table.itemSelectionChanged.connect(
             self.on_hidden_selected)
