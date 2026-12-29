@@ -902,6 +902,10 @@ class MainWindow(QMainWindow):
                 1, f"置き換えを選ぶ（{len(self.analysis.segments)}件）")
             self.center_tabs.setTabText(
                 2, f"個体情報（{len(self.analysis.protected)}件）")
+        elif self.diagnosis is not None and self.diagnosis.protected:
+            self.center_tabs.setTabText(1, "置き換えを選ぶ")
+            self.center_tabs.setTabText(
+                2, f"個体情報（{len(self.diagnosis.protected)}件）")
         else:
             self.center_tabs.setTabText(1, "置き換えを選ぶ")
             self.center_tabs.setTabText(2, "個体情報")
@@ -1967,6 +1971,7 @@ class MainWindow(QMainWindow):
                           "size": r.size, "state": state})
         self.region_map.set_items(items)
         self._fill_findings()
+        self._fill_protected(d.protected, editable=False)
         for r in d.regions:
             self.say(f"{r.name}: 0x{r.offset:08x} {bb.fmt_size(r.size)} "
                      f"FF{r.ff_ratio:.1%} エントロピー{r.entropy} {r.status}")
@@ -1990,6 +1995,34 @@ class MainWindow(QMainWindow):
             self.detail.setPlainText(
                 "表示する所見はない（情報(i)を表示すると通った検査も出る）")
         self._schedule_auto_analyze()
+
+    def _fill_protected(self, protected, editable: bool) -> None:
+        self.prot_table.setSortingEnabled(False)
+        self.prot_table.setRowCount(len(protected))
+        for row, p in enumerate(protected):
+            check = QTableWidgetItem()
+            check.setData(Qt.ItemDataRole.UserRole, p)
+            check.setCheckState(Qt.CheckState.Checked if p.enabled
+                                else Qt.CheckState.Unchecked)
+            if not editable:
+                check.setFlags(check.flags()
+                               & ~Qt.ItemFlag.ItemIsEnabled)
+                check.setToolTip("診断で検出した個体情報。"
+                                 "合成時は自動で保護される")
+            elif p.note:
+                check.setToolTip(p.note)
+            self.prot_table.setItem(row, 0, check)
+            for col, v in enumerate(
+                    [p.kind, f"0x{p.offset:08x}", f"{p.size} B",
+                     p.confidence, p.preview], start=1):
+                item = QTableWidgetItem(v)
+                item.setData(Qt.ItemDataRole.UserRole, p)
+                if col == 2:
+                    item.setFont(QFont("monospace"))
+                if p.note and col == 5:
+                    item.setToolTip(p.note)
+                self.prot_table.setItem(row, col, item)
+        self.prot_table.setSortingEnabled(True)
 
     def _fill_findings(self) -> None:
         if not self.diagnosis:
@@ -2209,27 +2242,7 @@ class MainWindow(QMainWindow):
                     item.setToolTip(s.note)
                 self.seg_table.setItem(row, col, item)
         self.seg_table.setSortingEnabled(True)
-        self.prot_table.setSortingEnabled(False)
-        self.prot_table.setRowCount(len(a.protected))
-        for row, p in enumerate(a.protected):
-            check = QTableWidgetItem()
-            check.setData(Qt.ItemDataRole.UserRole, p)
-            check.setCheckState(Qt.CheckState.Checked if p.enabled
-                                else Qt.CheckState.Unchecked)
-            if p.note:
-                check.setToolTip(p.note)
-            self.prot_table.setItem(row, 0, check)
-            for col, v in enumerate(
-                    [p.kind, f"0x{p.offset:08x}", f"{p.size} B",
-                     p.confidence, p.preview], start=1):
-                item = QTableWidgetItem(v)
-                item.setData(Qt.ItemDataRole.UserRole, p)
-                if col == 2:
-                    item.setFont(QFont("monospace"))
-                if p.note and col == 5:
-                    item.setToolTip(p.note)
-                self.prot_table.setItem(row, col, item)
-        self.prot_table.setSortingEnabled(True)
+        self._fill_protected(a.protected, editable=True)
         # Filling rebuilt the rows: re-read check states into the
         # analysis objects and refresh the tab counts.
         self._selected_replacements()

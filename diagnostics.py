@@ -63,6 +63,7 @@ class Diagnosis:
     limitations: list[str] = field(default_factory=list)
     details: dict = field(default_factory=dict)
     passed_checks: list[str] = field(default_factory=list)
+    protected: list = field(default_factory=list)
 
 
 @dataclass
@@ -594,6 +595,7 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
 
     # ---------------------------------------------------------- identity data
     protected = bb.find_protected(data, b"", None, regions, fvs)
+    details["protected"] = protected
     for p in protected:
         if p.confidence == "高":
             add("情報", "個体情報", p.offset, f"{p.kind} を検出",
@@ -709,7 +711,8 @@ def diagnose(path: str | Path, second_path: str | Path | None = None,
             "BIOSパスワードの値そのものは表示しない（有無の根拠のみ）",
             "2回読んで一致したダンプで判定すること",
         ],
-        details=details,
+        details={k: v for k, v in details.items() if k != "protected"},
+        protected=details.get("protected", []),
         passed_checks=sorted({f.title for f in findings
                               if f.severity == "情報"}))
 
