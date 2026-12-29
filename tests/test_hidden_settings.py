@@ -914,3 +914,16 @@ def test_lzma_headerless_raw_variant():
     comp = _lzma.compress(raw, format=_lzma.FORMAT_RAW, filters=filt)
     out, _prefix = hii_ifr._lzma_detect(comp, len(raw))
     assert out == raw
+
+
+def test_lzma_trailing_padding_and_xz():
+    import lzma as _lzma
+    raw = b"padding tolerant setup " * 100
+    alone = _lzma.compress(raw, format=_lzma.FORMAT_ALONE)
+    out, _ = hii_ifr._lzma_detect(alone + b"\xff" * 64, len(raw))
+    assert out == raw
+    out, _ = hii_ifr._lzma_detect(alone + b"\xff" * 64, None)
+    assert out == raw
+    xz = _lzma.compress(raw, format=_lzma.FORMAT_XZ)
+    out, _ = hii_ifr._lzma_detect(xz, len(raw))
+    assert out == raw

@@ -1087,6 +1087,46 @@ def detect_hidden_settings(source: str | Path | bytes,
         data = path.read_bytes()
         label = str(path)
     result, contexts = _analyze(data, label)
+    if not result.items and not isinstance(source, (bytes, bytearray)):
+        # Last resort: let UEFIExtract unpack the image (it knows
+        # vendor compression variants we may not) and scan the
+        # extracted bodies for HII.  Detection-only: the container
+        # mapping back to the original image is not proven.
+        try:
+            import subprocess
+            import tempfile
+            exe = bb.find_uefiextract()
+            if exe:
+                with tempfile.TemporaryDirectory() as td:
+                    work = Path(td) / "image.bin"
+                    work.write_bytes(data)
+                    subprocess.run([exe, str(work), "all"],
+                                   stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL,
+                                   timeout=180, check=False)
+                    seen_keys = set()
+                    for extracted in sorted(Path(td).rglob("*")):
+                        if not extracted.is_file() or \
+                                extracted == work or \
+                                extracted.stat().st_size < 1024:
+                            continue
+                        blob = extracted.read_bytes()
+                        sub, _ctx = _analyze(blob, str(extracted))
+                        for item in sub.items:
+                            key = (item.prompt, item.form_title,
+                                   item.var_name, item.offset)
+                            if key in seen_keys:
+                                continue
+                            seen_keys.add(key)
+                            result.items.append(item)
+                    if result.items:
+                        result.warnings.append(
+                            "UEFIExtract展開結果からHIIを検出した"
+                            "（検出のみ・表示パッチは不可）")
+                        contexts = []
+        except Exception as e:  # noqa: BLE001
+            result.warnings.append(f"UEFIExtractフォールバック失敗: {e}")
     result._contexts = contexts  # type: ignore[attr-defined]
     return result
 

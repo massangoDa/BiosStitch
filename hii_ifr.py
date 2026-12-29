@@ -244,42 +244,63 @@ def _ucs2_string(buf: bytes, start: int, end: int) -> tuple[str, int]:
     return text, pos
 
 
+def _lzma_try(cand: bytes, expected: int | None) -> bytes | None:
+    """One LZMA-family attempt; trailing padding is tolerated."""
+    attempts = []
+    try:
+        attempts.append(lzma.LZMADecompressor(format=lzma.FORMAT_ALONE))
+    except Exception:
+        pass
+    try:
+        attempts.append(lzma.LZMADecompressor(format=lzma.FORMAT_XZ))
+    except Exception:
+        pass
+    for dict_size in (1 << 23, 1 << 24, 1 << 26):
+        attempts.append(lzma.LZMADecompressor(
+            format=lzma.FORMAT_RAW,
+            filters=[{"id": lzma.FILTER_LZMA1, "dict_size": dict_size,
+                      "lc": 3, "lp": 0, "pb": 2}]))
+        attempts.append(lzma.LZMADecompressor(
+            format=lzma.FORMAT_RAW,
+            filters=[{"id": lzma.FILTER_LZMA2, "dict_size": dict_size}]))
+    for dec in attempts:
+        try:
+            out = dec.decompress(cand, MAX_DECOMPRESSED + 1)
+        except (lzma.LZMAError, EOFError, ValueError):
+            continue
+        if not out or len(out) > MAX_DECOMPRESSED:
+            continue
+        if expected not in (None, 0):
+            if len(out) == expected:
+                return out
+            continue
+        # No expected size: require a clean stream end, allowing
+        # FF/00 section padding after it.
+        if dec.eof and dec.unused_data.strip(b"\xff\x00") == b"":
+            return out
+    return None
+
+
 def _lzma_detect(payload: bytes, expected: int | None = None
                  ) -> tuple[bytes | None, bool]:
     candidates = [(payload, False)]
     if len(payload) > 17:
         candidates.append((payload[4:], True))
+    # Some vendors prepend an 8-byte uncompressed-size field.
+    if len(payload) > 21:
+        candidates.append((payload[8:], True))
     for cand, prefix4 in candidates:
         if len(cand) < 13:
             continue
-        try:
-            out = lzma.decompress(cand, format=lzma.FORMAT_ALONE)
-        except (lzma.LZMAError, EOFError, ValueError):
-            continue
-        if expected not in (None, 0) and len(out) != expected:
-            continue
-        if not out or len(out) > MAX_DECOMPRESSED:
-            continue
-        return out, prefix4
-    # Headerless raw LZMA1 stream (some Insyde builds strip the
-    # 13-byte .lzma header).  Try the standard UEFI filter settings.
-    for cand, prefix4 in candidates:
-        for dict_size in (1 << 23, 1 << 24, 1 << 26):
-            filt = [{"id": lzma.FILTER_LZMA1, "dict_size": dict_size,
-                     "lc": 3, "lp": 0, "pb": 2}]
-            try:
-                dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
-                                            filters=filt)
-                out = dec.decompress(cand, MAX_DECOMPRESSED + 1)
-            except (lzma.LZMAError, EOFError, ValueError):
-                continue
-            if expected not in (None, 0) and len(out) != expected:
-                continue
-            if not out or len(out) > MAX_DECOMPRESSED:
-                continue
-            if expected in (None, 0) and not dec.eof:
-                continue
+        out = _lzma_try(cand, expected)
+        if out is not None:
             return out, prefix4
+        # Trim FF/00 padding and retry (section-size alignment).
+        trimmed = cand.rstrip(b"\xff\x00")
+        if trimmed and trimmed != cand:
+            out = _lzma_try(trimmed, expected)
+            if out is not None:
+                return out, prefix4
     return None, False
 
 
@@ -581,7 +602,9 @@ def _parse_section_body(node: SectionNode, buf: bytes, pos: int, size: int,
             out, prefix4 = _lzma_detect(comp, unc_len)
             if out is None:
                 node.warnings.append("LZMA圧縮セクションを展開できない")
-                warnings.append(f"LZMA展開失敗 @0x{pos:x}")
+                warnings.append(
+                    f"LZMA展開失敗 @0x{pos:x} size=0x{size:x} "
+                    f"head={comp[:16].hex()}")
                 return
             node.inner = out
             node.lzma_prefix4 = prefix4
@@ -621,7 +644,9 @@ def _parse_section_body(node: SectionNode, buf: bytes, pos: int, size: int,
             out, prefix4 = _lzma_detect(comp, None)
             if out is None:
                 node.warnings.append("LZMAセクションを展開できない")
-                warnings.append(f"LZMA展開失敗 @0x{pos:x}")
+                warnings.append(
+                    f"LZMA展開失敗 @0x{pos:x} size=0x{size:x} "
+                    f"head={comp[:16].hex()}")
                 return
             node.inner = out
             node.lzma_prefix4 = prefix4
