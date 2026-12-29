@@ -596,7 +596,7 @@ class MainWindow(QMainWindow):
         filter_row.addWidget(self.hidden_count)
         hidden_layout.addLayout(filter_row)
         self.hidden_table = self._table(
-            ["表示状態", "変更時の危険度", "項目名"])
+            ["表示状態", "変更時の危険度", "種類", "項目名"])
         self._set_header_tooltips(self.hidden_table, {
             "表示状態": "表示中／常に非表示／条件つき非表示／表示中（操作不可）／到達不能／不明",
             "変更時の危険度": "その項目を表示／非表示／値変更したときの危険度。"
@@ -2510,7 +2510,20 @@ class MainWindow(QMainWindow):
             it.prompt.casefold()))
         table.setRowCount(len(items))
         for row, item in enumerate(items):
-            vals = [item.display_state, item.risk,
+            type_label = {
+                "text": "テキスト（表示のみ）",
+                "one_of": "選択（コンボボックス）",
+                "checkbox": "チェックボックス",
+                "numeric": "数値入力",
+                "string": "文字列入力",
+                "password": "パスワード",
+                "date": "日付",
+                "time": "時刻",
+                "action": "ボタン",
+                "ref": "メニュー参照",
+                "ordered_list": "並び替えリスト",
+            }.get(item.type, item.type or "不明")
+            vals = [item.display_state, item.risk, type_label,
                     item.prompt or "（項目名なし）"]
             for col, val in enumerate(vals):
                 cell = QTableWidgetItem(str(val))
@@ -2524,7 +2537,7 @@ class MainWindow(QMainWindow):
                           "ok" if item.display_state == hset.DISPLAY_VISIBLE
                           else "unknown")
                     cell.setForeground(QColor(color[st]))
-                if col == 2:
+                if col == 3:
                     cell.setToolTip(
                         f"{item.form_title} / 現在値 {item.current_value}\n"
                         + (item.hidden_reason or "表示中")
