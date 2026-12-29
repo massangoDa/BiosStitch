@@ -43,16 +43,15 @@ PLACEHOLDERS = [
     b"Not Applicable", b"To be filled by O.E.M.", b"0123456789",
     b"System manufacturer", b"System Product Name",
 ]
-# Windows product keys only use this 24-character alphabet (no vowels,
-# 0/1/5, L/N/S/Z), so 5x5 strings containing other characters are not keys.
-WINDOWS_KEY_CHARS = "BCDFGHJKMPQRTVWXY2346789"
+# OA3/Windows keys in Dell DVAR stores use a wider alphabet than the
+# classic 24-character set (e.g. they can contain N), so match the
+# 5x5 shape over A-Z0-9 and filter placeholders/letter-only strings.
 KEY_RE = re.compile(
-    rb"(?<![A-Z0-9])[BCDFGHJKMPQRTVWXY2346789]{5}"
-    rb"(?:-[BCDFGHJKMPQRTVWXY2346789]{5}){4}(?![A-Z0-9])")
+    rb"(?<![A-Z0-9])[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}(?![A-Z0-9])")
 # Same product-key shape stored as UTF-16LE (some OEM strings).
 KEY16_RE = re.compile(
-    rb"(?<![A-Z0-9]\x00)(?:[BCDFGHJKMPQRTVWXY2346789]\x00){5}"
-    rb"(?:-\x00(?:[BCDFGHJKMPQRTVWXY2346789]\x00){5}){4}"
+    rb"(?<![A-Z0-9]\x00)(?:[A-Z0-9]\x00){5}"
+    rb"(?:-\x00(?:[A-Z0-9]\x00){5}){4}"
     rb"(?![A-Z0-9]\x00)")
 LABEL_RE = re.compile(
     rb"(?i)(service\s*tag|serial\s*(?:number|no\.?)?|system\s*serial|"
@@ -718,7 +717,7 @@ def find_protected(dump: bytes, official: bytes,
         # Skip a range already covered by a larger protected range (e.g.
         # the Windows key inside a DVAR store).
         if any(p.offset <= off and off + size <= p.offset + p.size
-               for p in out):
+               for p in out) and "Windowsキー" not in kind:
             return
         out[:] = [p for p in out
                   if not (off <= p.offset and p.offset + p.size <= off + size)]
@@ -891,8 +890,9 @@ def find_protected(dump: bytes, official: bytes,
     # official position (or official has a placeholder there).
     for m in KEY_RE.finditer(dump):
         token = m.group(0).decode()
-        if len(set(token.replace("-", ""))) <= 2:
-            continue  # XXXXX-XXXXX... style placeholder
+        if len(set(token.replace("-", ""))) <= 2 \
+                or not any(c.isdigit() for c in token):
+            continue  # placeholder / letter-only string, not a key
         o_off = mapped_official(m.start(), len(m.group(0)))
         if o_off is not None and 0 <= o_off \
                 and official[o_off:o_off + len(m.group(0))] == m.group(0):
@@ -907,7 +907,8 @@ def find_protected(dump: bytes, official: bytes,
             token = raw.decode("utf-16le")
         except UnicodeDecodeError:
             continue
-        if len(set(token.replace("-", ""))) <= 2:
+        if len(set(token.replace("-", ""))) <= 2 \
+                or not any(c.isdigit() for c in token):
             continue
         o_off = mapped_official(m.start(), len(raw))
         if o_off is not None and 0 <= o_off \
@@ -977,11 +978,6 @@ def find_protected(dump: bytes, official: bytes,
                                 and sum(blob[pos:pos + length]) % 256 == 0:
                             found.append("ACPI MSDM (Windowsキー)")
                     pos += 4
-                if KEY_RE.search(blob) or KEY16_RE.search(blob):
-                    found.append("Windowsキー候補")
-                if re.search(rb"(?<![A-Z0-9])[BCDFGHJKMPQRTVWXY2-9]{25}"
-                             rb"(?![A-Z0-9])", blob):
-                    found.append("Windowsキー候補（ハイフンなし）")
             for kind in dict.fromkeys(found):
                 add(kind + "（圧縮内）", fpos, fsize, "高", "****",
                     "圧縮セクション展開後に検出。FFSファイル単位で保持",
