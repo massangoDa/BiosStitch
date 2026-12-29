@@ -261,6 +261,25 @@ def _lzma_detect(payload: bytes, expected: int | None = None
         if not out or len(out) > MAX_DECOMPRESSED:
             continue
         return out, prefix4
+    # Headerless raw LZMA1 stream (some Insyde builds strip the
+    # 13-byte .lzma header).  Try the standard UEFI filter settings.
+    for cand, prefix4 in candidates:
+        for dict_size in (1 << 23, 1 << 24, 1 << 26):
+            filt = [{"id": lzma.FILTER_LZMA1, "dict_size": dict_size,
+                     "lc": 3, "lp": 0, "pb": 2}]
+            try:
+                dec = lzma.LZMADecompressor(format=lzma.FORMAT_RAW,
+                                            filters=filt)
+                out = dec.decompress(cand, MAX_DECOMPRESSED + 1)
+            except (lzma.LZMAError, EOFError, ValueError):
+                continue
+            if expected not in (None, 0) and len(out) != expected:
+                continue
+            if not out or len(out) > MAX_DECOMPRESSED:
+                continue
+            if expected in (None, 0) and not dec.eof:
+                continue
+            return out, prefix4
     return None, False
 
 
@@ -1489,15 +1508,29 @@ def parse_ffs(data: bytes, fv: bb.Fv, pos: int, size: int,
     guid = _uuid(header[:16]) or "00000000-0000-0000-0000-000000000000"
     ftype = header[0x12]
     state_raw = header[0x17]
+    sub_warn: list[str] = []
     sections = parse_sections(data, pos + header_size, pos + size, 0,
-                              warnings)
+                              sub_warn)
+    if sections:
+        warnings.extend(sub_warn)
+    else:
+        # Raw / FV-image / vendor-defined body: not a section stream.
+        # Keep it as one scannable leaf (HII may live directly in it)
+        # instead of reporting a bogus section error.
+        body = data[pos + header_size:pos + size]
+        if body.strip(b"\xff\x00"):
+            leaf = SectionNode(
+                stype=0x19, data=data, offset=pos + header_size,
+                size=size - header_size, header_len=0,
+                leaf_kind="other", payload_rel=0, patchable=False)
+            sections = [leaf]
     ffs = FfsFile(offset=pos, size=size, header_size=header_size, guid=guid,
                   ftype=ftype, attrs=attrs, state_raw=state_raw,
                   sections=sections, ui_name=_ffs_ui_name(sections))
     return ffs
 
 
-def scan_hii(image: bytes, run_uefiextract: bool = False) -> HiiScan:
+def _scan_hii_main(image: bytes) -> HiiScan:
     """Find every HII forms package in `image` and parse it.
 
     `run_uefiextract` is accepted for API compatibility; the built-in
@@ -1599,7 +1632,110 @@ def scan_hii(image: bytes, run_uefiextract: bool = False) -> HiiScan:
                     elif forms_data.strip(b"\xff\x00"):
                         scan.warnings.append(
                             f"FormSetのないformsパッケージ @0x{ffs.offset:x}")
-    # De-duplicate repeated warnings while keeping order.
+    return scan
+
+
+def _docs_from_plists(ffs: FfsFile, plists: list[HiiPackageList],
+                      scan: HiiScan) -> None:
+    """Parse forms/strings packages of one module into scan.docs."""
+    merged_strings: dict[str, dict[int, str]] = {}
+    for plist in plists:
+        for pkg in plist.packages:
+            if pkg.type != HII_PKG_STRINGS:
+                continue
+            try:
+                lang, smap = parse_hii_string_package(
+                    plist.blob[pkg.offset:pkg.offset + pkg.length])
+            except Exception as e:  # noqa: BLE001
+                scan.warnings.append(
+                    f"文字列パッケージ解析失敗 @0x{ffs.offset:x}: {e}")
+                continue
+            merged_strings.setdefault(lang, {}).update(smap)
+    for plist in plists:
+        for pkg in plist.packages:
+            if pkg.type != HII_PKG_FORMS:
+                continue
+            forms_data = plist.blob[pkg.offset + 4:pkg.offset + pkg.length]
+            root, errors = parse_ifr_tree(forms_data)
+            doc = FormSetDoc(
+                ffs=ffs, package_list=plist, package=pkg,
+                forms_data=forms_data, forms_abs_offset=pkg.offset + 4,
+                strings=merged_strings, errors=list(errors), root=root)
+            fs_nodes = [n for n in root.children
+                        if n.opcode == OP_FORM_SET]
+            if not fs_nodes:
+                fs_nodes = _collect_descendants(root, OP_FORM_SET)
+            for fs_node in fs_nodes:
+                try:
+                    doc.formsets.append(_parse_formset(fs_node))
+                except (ValueError, struct.error) as e:
+                    doc.errors.append(f"FormSet解析失敗: {e}")
+            if doc.formsets:
+                for fs in doc.formsets:
+                    referenced = {fid for fid, fsguid in fs.refs
+                                  if fid is not None
+                                  and not (fsguid and fs.guid
+                                           and fsguid != fs.guid)}
+                    for idx, form in enumerate(fs.forms):
+                        form.reachable = (idx == 0
+                                          or form.form_id in referenced)
+                    for q in fs.questions:
+                        if q.form_id is not None:
+                            matches = [f for f in fs.forms
+                                       if f.form_id == q.form_id]
+                            if matches:
+                                q.form_reachable = matches[0].reachable
+                scan.docs.append(doc)
+
+
+def scan_hii(image: bytes, run_uefiextract: bool = False) -> HiiScan:
+    """Find every HII forms package in `image` and parse it.
+
+    Primary path walks FVs/FFS/sections (UEFIExtract-equivalent,
+    including LZMA/EFI/Tiano decompression).  If that finds nothing
+    (Insyde-style layouts: HII inside a nested/compressed FV image or
+    directly in a raw region), fall back to scanning nested FV blobs
+    and then the whole image for HII package lists.  Fallback hits are
+    detection-only (not patchable) because their exact container is
+    not proven.
+    """
+    scan = _scan_hii_main(image)
+    if not scan.docs:
+        blobs: list[bytes] = []
+        for ffs in scan.files:
+            stack = list(ffs.sections)
+            while stack:
+                node = stack.pop()
+                if node.inner and b"_FVH" in node.inner:
+                    blobs.append(node.inner)
+                payload = node.payload()
+                if payload and b"_FVH" in payload:
+                    blobs.append(payload)
+                stack.extend(node.children)
+        for blob in blobs:
+            sub = _scan_hii_main(blob)
+            for doc in sub.docs:
+                doc.package_list.leaf = None
+                doc.package_list.patchable = False
+                scan.docs.append(doc)
+            scan.files.extend(sub.files)
+            if scan.docs:
+                scan.warnings.append(
+                    "入れ子FVの中からHIIを検出した（検出のみ・"
+                    "表示パッチは不可）")
+                break
+    if not scan.docs:
+        plists = find_hii_package_lists(image, None)
+        if plists:
+            pseudo = FfsFile(offset=0, size=len(image), header_size=0,
+                             guid=plists[0].guid or
+                             "00000000-0000-0000-0000-000000000000",
+                             ftype=0, attrs=0, state_raw=0)
+            _docs_from_plists(pseudo, plists, scan)
+            if scan.docs:
+                scan.warnings.append(
+                    "イメージ全体の走査でHIIを検出した（検出のみ・"
+                    "表示パッチは不可）")
     seen: set[str] = set()
     scan.warnings = [w for w in scan.warnings
                      if not (w in seen or seen.add(w))]

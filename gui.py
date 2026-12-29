@@ -190,7 +190,7 @@ class MainWindow(QMainWindow):
         self.resize(1440, 860)
         self.setMinimumWidth(1100)
         self.setStyleSheet("""
-            QPushButton { padding: 6px 12px; border: 1px solid palette(mid);
+            QPushButton { padding: 8px 16px; border: 1px solid palette(mid);
                           border-radius: 6px; }
             QPushButton:hover:enabled { border-color: palette(highlight); }
             QPushButton:disabled { color: palette(mid); }
@@ -200,15 +200,15 @@ class MainWindow(QMainWindow):
             QPushButton[primary="true"]:disabled {
                 background: palette(button); color: palette(mid);
                 border-color: palette(mid); }
-            QLineEdit, QComboBox { padding: 5px 8px;
+            QLineEdit, QComboBox { padding: 7px 10px;
                 border: 1px solid palette(mid); border-radius: 6px; }
             QGroupBox { border: 1px solid palette(mid); border-radius: 8px;
-                        margin-top: 10px; padding: 10px 8px 8px 8px; }
+                        margin-top: 12px; padding: 14px 12px 12px 12px; }
             QGroupBox::title { subcontrol-origin: margin; left: 8px;
                                padding: 0 4px; font-weight: bold; }
             QTabWidget::pane { border: 1px solid palette(mid);
                                border-radius: 6px; top: -1px; }
-            QTabBar::tab { padding: 7px 14px; border: 1px solid palette(mid);
+            QTabBar::tab { padding: 9px 18px; border: 1px solid palette(mid);
                            border-bottom: none; border-top-left-radius: 6px;
                            border-top-right-radius: 6px; }
             QTabBar::tab:selected { font-weight: bold;
@@ -217,10 +217,11 @@ class MainWindow(QMainWindow):
             QTableWidget, QTreeWidget, QTextEdit {
                 border: 1px solid palette(mid); border-radius: 6px;
                 alternate-background-color: palette(alternate-base); }
-            QHeaderView::section { padding: 5px 8px; font-weight: bold;
+            QHeaderView::section { padding: 8px 10px; font-weight: bold;
                 border: none; border-bottom: 1px solid palette(mid); }
             QSplitter::handle { width: 6px; }
-            QCheckBox { spacing: 6px; }
+            QCheckBox { spacing: 8px; }
+            QTableWidget::item { padding: 4px 8px; }
         """)
         self.analysis: bb.Analysis | None = None
         self.diagnosis: dg.Diagnosis | None = None
@@ -250,10 +251,11 @@ class MainWindow(QMainWindow):
 
         root = QWidget()
         layout = QVBoxLayout(root)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
 
         top_bar = QHBoxLayout()
+        top_bar.setSpacing(10)
         title = QLabel("BiosStitch")
         title_font = title.font()
         title_font.setBold(True)
@@ -282,7 +284,7 @@ class MainWindow(QMainWindow):
         left.setMinimumWidth(220)
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(6)
+        left_layout.setSpacing(10)
         files_title = QLabel("1. ファイルを選ぶ")
         files_title.setFont(QFont("", -1, QFont.Weight.Bold))
         left_layout.addWidget(files_title)
@@ -304,6 +306,7 @@ class MainWindow(QMainWindow):
         self.dump_edit.textChanged.connect(self._on_dump_changed)
         self.official_edit.textChanged.connect(self._on_official_changed)
         open_row = QHBoxLayout()
+        open_row.setSpacing(10)
         open_dump_btn = QPushButton("ダンプを開く")
         open_dump_btn.setProperty("primary", True)
         open_dump_btn.clicked.connect(lambda: self._pick(
@@ -340,11 +343,12 @@ class MainWindow(QMainWindow):
         center.setMinimumWidth(460)
         center_layout = QVBoxLayout(center)
         center_layout.setContentsMargins(0, 0, 0, 0)
-        center_layout.setSpacing(8)
+        center_layout.setSpacing(12)
         # All workflow actions live in this one numbered bar, in the
         # order they are used. The next recommended one is outlined
         # and named in the line below; file opening stays on the left.
         buttons = QHBoxLayout()
+        buttons.setSpacing(10)
         self.diagnose_btn = QPushButton("1. 診断（自動）")
         self.diagnose_btn.setToolTip("ダンプを入れると自動で診断します。"
                                      "これは再診断用のボタンです")
@@ -412,7 +416,7 @@ class MainWindow(QMainWindow):
         self.next_step.setWordWrap(True)
         self.next_step.setStyleSheet(
             "QLabel { border: 1px solid palette(highlight);"
-            " border-radius: 6px; padding: 7px 10px; }")
+            " border-radius: 6px; padding: 10px 14px; }")
         center_layout.addWidget(self.next_step)
 
         self.build_reason = QLabel("")
@@ -459,7 +463,7 @@ class MainWindow(QMainWindow):
 
         diag_tab = QWidget()
         diag_layout = QVBoxLayout(diag_tab)
-        diag_layout.setContentsMargins(6, 6, 6, 6)
+        diag_layout.setContentsMargins(12, 12, 12, 12)
         diag_layout.addWidget(self._hint_label(
             "行を選ぶと右に根拠と次の一手が出ます。"))
         self.show_info = QCheckBox("情報(i)の項目も表示する")
@@ -489,11 +493,12 @@ class MainWindow(QMainWindow):
 
         seg_tab = QWidget()
         seg_layout = QVBoxLayout(seg_tab)
-        seg_layout.setContentsMargins(6, 6, 6, 6)
+        seg_layout.setContentsMargins(12, 12, 12, 12)
         seg_layout.addWidget(self._hint_label(
             "チェックした区画だけ公式の内容に置き換えます。"
             "解析直後は推奨区間が自動で選ばれています。"))
         rec_row = QHBoxLayout()
+        rec_row.setSpacing(10)
         rec_row.addWidget(self.apply_rec_btn)
         rec_row.addWidget(self.clear_rec_btn)
         rec_row.addWidget(self.full_base_btn)
@@ -520,7 +525,7 @@ class MainWindow(QMainWindow):
 
         prot_tab = QWidget()
         prot_layout = QVBoxLayout(prot_tab)
-        prot_layout.setContentsMargins(6, 6, 6, 6)
+        prot_layout.setContentsMargins(12, 12, 12, 12)
         prot_layout.addWidget(self._hint_label(
             "チェックした範囲は合成時にダンプの値へ戻します。"
             "通常は全てチェックのまま。"))
@@ -546,11 +551,12 @@ class MainWindow(QMainWindow):
         # ---- hidden settings (detection + guarded enabling) ----
         hidden_tab = QWidget()
         hidden_layout = QVBoxLayout(hidden_tab)
-        hidden_layout.setContentsMargins(6, 6, 6, 6)
+        hidden_layout.setContentsMargins(12, 12, 12, 12)
         hidden_layout.addWidget(self._hint_label(
             "危険度は「変更したとき」の危険度で、表示中かどうかとは別。"
             "「禁止」はこのツールでは変更しない項目です。"))
         hidden_btn_row = QHBoxLayout()
+        hidden_btn_row.setSpacing(10)
         self.hidden_detect_btn = QPushButton("ダンプから隠し設定を検出")
         self.hidden_detect_btn.setToolTip(
             "ダンプ内のFV/FFSを展開し、HII forms/stringsを解析します"
@@ -562,6 +568,7 @@ class MainWindow(QMainWindow):
         hidden_btn_row.addWidget(self.hidden_status, stretch=1)
         hidden_layout.addLayout(hidden_btn_row)
         filter_row = QHBoxLayout()
+        filter_row.setSpacing(10)
         self.hidden_search = QLineEdit()
         self.hidden_search.setPlaceholderText("項目名・フォームで検索")
         self.hidden_search.textChanged.connect(self._filter_hidden)
@@ -615,7 +622,9 @@ class MainWindow(QMainWindow):
         hidden_layout.addWidget(self.hidden_selected_label)
         change_box = QGroupBox("変更する（1回に1項目だけ）")
         change_layout = QVBoxLayout(change_box)
+        change_layout.setSpacing(10)
         prep_row = QHBoxLayout()
+        prep_row.setSpacing(10)
         prep_row.addWidget(QLabel("操作:"))
         self.hidden_mode = QComboBox()
         self.hidden_mode.addItem("表示する", hset.MODE_SHOW)
@@ -643,7 +652,9 @@ class MainWindow(QMainWindow):
         hidden_layout.addWidget(change_box)
         apply_box = QGroupBox("適用条件（全部必須）")
         apply_layout = QVBoxLayout(apply_box)
+        apply_layout.setSpacing(10)
         backup_row = QHBoxLayout()
+        backup_row.setSpacing(10)
         backup_row.addWidget(QLabel("バックアップ1:"))
         self.hidden_backup1_edit = QLineEdit()
         self.hidden_backup1_edit.setPlaceholderText(
@@ -672,6 +683,7 @@ class MainWindow(QMainWindow):
         backup_row.addWidget(b2_btn)
         apply_layout.addLayout(backup_row)
         confirm_row = QHBoxLayout()
+        confirm_row.setSpacing(10)
         self.hidden_working_chk = QCheckBox(
             "正常に起動する状態で取得したダンプである")
         self.hidden_spi_chk = QCheckBox(
@@ -722,13 +734,13 @@ class MainWindow(QMainWindow):
         side.setMinimumWidth(320)
         side_layout = QVBoxLayout(side)
         side_layout.setContentsMargins(0, 0, 0, 0)
-        side_layout.setSpacing(6)
+        side_layout.setSpacing(10)
         self.side_tabs = QTabWidget()
         self.side_tabs.setDocumentMode(True)
 
         detail_tab = QWidget()
         detail_layout = QVBoxLayout(detail_tab)
-        detail_layout.setContentsMargins(6, 6, 6, 6)
+        detail_layout.setContentsMargins(12, 12, 12, 12)
         self.detail = QTextEdit(readOnly=True)
         self.detail.setPlainText(
             "左のツリー、区画マップ、表の項目を選ぶと、"
@@ -738,7 +750,7 @@ class MainWindow(QMainWindow):
 
         preview_tab = QWidget()
         preview_layout = QVBoxLayout(preview_tab)
-        preview_layout.setContentsMargins(6, 6, 6, 6)
+        preview_layout.setContentsMargins(12, 12, 12, 12)
         preview_layout.addWidget(self._hint_label(
             "合成すると何が変わるかの要約。保存される内容と同じ計算です。"))
         self.preview = QTextEdit(readOnly=True)
@@ -748,9 +760,10 @@ class MainWindow(QMainWindow):
 
         inspector_tab = QWidget()
         inspector_layout = QVBoxLayout(inspector_tab)
-        inspector_layout.setContentsMargins(6, 6, 6, 6)
-        inspector_layout.setSpacing(6)
+        inspector_layout.setContentsMargins(12, 12, 12, 12)
+        inspector_layout.setSpacing(10)
         addr_row = QHBoxLayout()
+        addr_row.setSpacing(10)
         self.inspector_addr_edit = QLineEdit()
         self.inspector_addr_edit.setPlaceholderText("番地 0x00700000")
         self.inspector_addr_edit.setFont(QFont("monospace"))
@@ -773,6 +786,7 @@ class MainWindow(QMainWindow):
         addr_row.addWidget(self.inspector_context)
         inspector_layout.addLayout(addr_row)
         diff_row = QHBoxLayout()
+        diff_row.setSpacing(10)
         self.prev_diff_btn = QPushButton("◀ 前の差分")
         self.prev_diff_btn.clicked.connect(lambda: self._jump_diff(-1))
         self.next_diff_btn = QPushButton("次の差分 ▶")
@@ -918,6 +932,7 @@ class MainWindow(QMainWindow):
             QHeaderView.ResizeMode.ResizeToContents)
         t.horizontalHeader().setStretchLastSection(True)
         t.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        t.verticalHeader().setDefaultSectionSize(32)
         t.setSortingEnabled(True)
         t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         return t

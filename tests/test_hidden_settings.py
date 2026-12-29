@@ -888,3 +888,29 @@ def test_risk_keyboard_backlight_and_info_text():
         != hs.RISK_HIGH
     assert items["Memory Speed"].risk == hs.RISK_LOW
     assert items["Supervisor Password"].risk == hs.RISK_PROHIBITED
+
+
+def test_hii_fallback_raw_image_scan():
+    # HII package list sitting in a raw region with no FV around it
+    # (Insyde-style layout): detection must still find the items.
+    inner = standard_builder().build()
+    # Strip the FV wrapper by embedding the whole image in padding;
+    # the FV inside is still found, so also test a bare package list.
+    res = hs.detect_hidden_settings(b"\xff" * 0x1000 + inner)
+    assert res.items
+    # Bare: take the raw section payload (package list) alone.
+    scan = hii_ifr.scan_hii(inner)
+    blob = scan.docs[0].package_list.blob
+    res2 = hs.detect_hidden_settings(b"\x00" * 0x800 + blob)
+    assert res2.items
+    assert any("全体の走査" in w for w in res2.warnings)
+
+
+def test_lzma_headerless_raw_variant():
+    import lzma as _lzma
+    raw = b"InsydeH2O setup data " * 200
+    filt = [{"id": _lzma.FILTER_LZMA1, "dict_size": 1 << 23,
+             "lc": 3, "lp": 0, "pb": 2}]
+    comp = _lzma.compress(raw, format=_lzma.FORMAT_RAW, filters=filt)
+    out, _prefix = hii_ifr._lzma_detect(comp, len(raw))
+    assert out == raw
