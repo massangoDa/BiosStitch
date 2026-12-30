@@ -78,14 +78,14 @@ class NvramMixin:
     def _nvram_done(self, result: nv.NvramResult) -> None:
         self.nvram_result = result
         live = [s for s in result.stores if not s.template]
+        ifr_text = (f"IFR照合{result.ifr_checked}件　"
+                    f"範囲外{len(result.ifr_out_of_range)}件"
+                    if result.ifr_checked else "IFR照合 未確認")
         self.nvram_status.setText(
             f"判定: {result.verdict}　ストア{len(live)}件　"
-            f"変数{len(result.variables)}件　"
-            f"IFR照合{result.ifr_checked}件　"
-            f"範囲外{len(result.ifr_out_of_range)}件")
+            f"変数{len(result.variables)}件　{ifr_text}")
         self.say(f"NVRAM解析: {result.verdict} "
-                 f"変数{len(result.variables)}件 "
-                 f"範囲外{len(result.ifr_out_of_range)}件")
+                 f"変数{len(result.variables)}件 {ifr_text}")
         table = self.nvram_table
         table.setSortingEnabled(False)
         table.setRowCount(len(result.variables))

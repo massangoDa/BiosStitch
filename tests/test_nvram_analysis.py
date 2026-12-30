@@ -178,3 +178,64 @@ def test_source_bytes_unchanged(tmp_path):
     nv.analyze_nvram(path.read_bytes(), ifr_items=[])
     after = hashlib.sha256(path.read_bytes()).hexdigest()
     assert before == after
+
+
+def data_only(data: bytes, next_dist: int = 0xFFFFFF) -> bytes:
+    size = 10 + len(data)
+    return (b"NVAR" + struct.pack("<H", size)
+            + next_dist.to_bytes(3, "little") + bytes([0x88]) + data)
+
+
+def ext_entry(name: str, data: bytes, guid_index: int = 0,
+              ext_len: int = 40) -> bytes:
+    # Authenticated variable: ASCII name, extended header at the end
+    # whose last 2 bytes are the extended header length.
+    name_b = name.encode() + b"\x00"
+    size = 10 + 1 + len(name_b) + len(data) + ext_len
+    attrs = 0x80 | 0x40 | 0x10 | 0x02 | 0x01
+    hdr = (b"NVAR" + struct.pack("<H", size)
+           + (0xFFFFFF).to_bytes(3, "little")
+           + bytes([attrs, guid_index]))
+    ext = b"\x00" * (ext_len - 2) + struct.pack("<H", ext_len)
+    return hdr + name_b + data + ext
+
+
+def test_extended_header_at_end_name_and_data():
+    img = image(store_body(
+        [ext_entry("dbx", b"\x01\x02\x03"),
+         ext_entry("CurrentPolicy", b"\x05")],
+        [SETUP_GUID]))
+    r = nv.analyze_nvram(img, ifr_items=[])
+    names = {v.name: v for v in r.variables}
+    assert names["dbx"].latest.data == b"\x01\x02\x03"
+    assert names["CurrentPolicy"].latest.data == b"\x05"
+    assert not any(f.severity == nv.SEV_BAD for f in r.findings)
+
+
+def test_data_only_history_chain_matches_reference_model():
+    # Named head -> data-only newer versions via next distance.
+    head = entry("Setup", bytes([1]), valid=True)
+    hist1 = data_only(bytes([2]))
+    head = entry("Setup", bytes([1]), valid=True,
+                 next_dist=len(head))
+    hist1 = data_only(bytes([2]), next_dist=len(hist1))
+    hist2 = data_only(bytes([3]))
+    img = image(store_body([head, hist1, hist2], [SETUP_GUID]))
+    r = nv.analyze_nvram(img, ifr_items=[])
+    setup = next(v for v in r.variables if v.name == "Setup")
+    assert [e.data for e in setup.versions] == [
+        bytes([1]), bytes([2]), bytes([3])]
+    assert setup.latest.data == bytes([3])
+    assert setup.valid
+    assert not any("次版への距離" in f.title for f in r.findings)
+    # No unnamed data-only variable is listed.
+    assert all(v.name for v in r.variables)
+
+
+def test_next_distance_to_non_data_only_is_bad():
+    head = entry("Setup", bytes([1]))
+    head = entry("Setup", bytes([1]), next_dist=len(head))
+    other = entry("Timeout", bytes([2]), guid_index=1)
+    img = image(store_body([head, other], [SETUP_GUID, OTHER_GUID]))
+    r = nv.analyze_nvram(img, ifr_items=[])
+    assert any("次版への距離" in f.title for f in r.findings)

@@ -15,13 +15,13 @@ After the header comes either an embedded 16-byte GUID (0x04) or a
 1-byte GUID index into the GUID table at the end of the store (index
 0 is the last 16 bytes of the store, counting backwards), then the
 NUL-terminated name (ASCII with 0x02, else UCS-2), then the data.
-
-Entries are packed sequentially by size; a rewritten variable appends
-a new entry and clears the valid bit of the old one.  There is no
-checksum field in the base header (verified on the real dump: no
-extended-header entries either).  Extended-header entries (0x10) are
-parsed as: byte at +10 = extended header size, body follows it; its
-checksum layout is not verified, so it is reported as 未確認.
+Data-only entries (0x08) have neither name nor GUID: they are the
+newer versions of a variable, reached through the previous
+version's next-distance link (verified on a real Dell dump: the
+named entry is the first version, data-only entries follow it in
+chronological order).  Extended-header entries (0x10) carry the
+extended header at the END of the entry; its last 2 bytes are the
+extended header length, excluded from the data.
 
 This module never modifies anything.  Values of variables whose name
 suggests a password/key/secret are never exposed.
@@ -119,8 +119,13 @@ class Variable:
 
     @property
     def latest(self) -> NvarEntry:
-        valid = [e for e in self.versions if e.valid]
-        return (valid or self.versions)[-1]
+        # Versions are chronological (named head first, then the
+        # data-only newer versions), so the last one is current.
+        return self.versions[-1]
+
+    @property
+    def valid(self) -> bool:
+        return bool(self.versions) and self.versions[-1].valid
 
 
 @dataclass
@@ -214,13 +219,19 @@ def _parse_entry(data: bytes, pos: int, store_end: int,
             pos))
         return None
     body = pos + 10
-    if attrs & 0x10:  # extended header: first byte is its size
-        ext = data[body] if body < pos + size else 0
-        findings.append(Finding(
-            SEV_UNKNOWN, "拡張ヘッダ付きNVARエントリ",
-            "拡張ヘッダ内のチェックサム形式は未確認のため検証していない",
-            pos))
-        body += 1 + ext
+    data_end = pos + size
+    if attrs & 0x10:
+        # Extended header sits at the end; its last 2 bytes are
+        # the extended header length.
+        if size >= 12:
+            ext_len = struct.unpack_from("<H", data, pos + size - 2)[0]
+            if 2 <= ext_len <= size - 10:
+                data_end = pos + size - ext_len
+            else:
+                findings.append(Finding(
+                    SEV_BAD, "NVAR拡張ヘッダ長が範囲外",
+                    f"ext_len={ext_len:#x} size={size:#x}", pos))
+                return None
     guid = None
     guid_index = None
     if attrs & 0x04:
@@ -236,16 +247,16 @@ def _parse_entry(data: bytes, pos: int, store_end: int,
     name = ""
     if not attrs & 0x08:
         if attrs & 0x02:
-            raw = data[body:pos + size].split(b"\x00")[0]
+            raw = data[body:data_end].split(b"\x00")[0]
             name = raw.decode("ascii", errors="replace")
             body += len(raw) + 1
         else:
-            end = data.find(b"\x00\x00", body, pos + size)
+            end = data.find(b"\x00\x00", body, data_end)
             if end < 0:
-                end = pos + size
+                end = data_end
             name = data[body:end].decode("utf-16-le", errors="replace")
-            body = min(end + 2, pos + size)
-    if body > pos + size:
+            body = min(end + 2, data_end)
+    if body > data_end:
         findings.append(Finding(
             SEV_BAD, "NVARエントリのヘッダがサイズを超えている",
             f"name={name!r}", pos))
@@ -253,7 +264,7 @@ def _parse_entry(data: bytes, pos: int, store_end: int,
     return NvarEntry(
         offset=pos, size=size, next_dist=next_dist, attrs=attrs,
         name=name, guid=guid, guid_index=guid_index,
-        data_offset=body, data=data[body:pos + size],
+        data_offset=body, data=data[body:data_end],
         store_index=store_index, nested=nested)
 
 
@@ -279,21 +290,28 @@ def _parse_store(data: bytes, start: int, end: int, store_index: int,
         if entry is None:
             break
         store.entries.append(entry)
-        # Validate the next-version link when present.
-        if entry.next_dist not in (0, 0xFFFFFF):
-            target = pos + entry.next_dist
-            ok = (target + 10 <= end
-                  and data[target:target + 4] == b"NVAR")
-            if ok:
-                nxt = _parse_entry(data, target, end, guids, [],
-                                   store_index)
-                ok = nxt is not None and nxt.name == entry.name
-            if not ok:
-                findings.append(Finding(
-                    SEV_BAD, "NVARの次版への距離が壊れている",
-                    f"{entry.name}: next={entry.next_dist:#x} "
-                    f"先(0x{target:x})が同名エントリでない", pos))
         pos += entry.size
+    # Validate next-version links: the target must be an entry in
+    # this store, normally a valid data-only entry (the newer
+    # version has no name/GUID of its own).
+    by_offset = {e.offset: e for e in store.entries}
+    for entry in store.entries:
+        if entry.next_dist in (0, 0xFFFFFF):
+            continue
+        target = entry.offset + entry.next_dist
+        nxt = by_offset.get(target)
+        ok = nxt is not None and (
+            (nxt.attrs & 0x08 and nxt.valid)
+            or (entry.name and nxt.name == entry.name))
+        if not ok:
+            findings.append(Finding(
+                SEV_BAD, "NVARの次版への距離が壊れている",
+                f"{entry.name or '(データのみ)'}: "
+                f"next={entry.next_dist:#x} 先(0x{target:x})が"
+                + ("エントリでない" if nxt is None else
+                   f"有効なデータのみエントリでない"
+                   f"(attrs={nxt.attrs:#x})"),
+                entry.offset))
     return store
 
 
@@ -385,12 +403,32 @@ def analyze_nvram(data: bytes, free_warn_bytes: int = 8192,
                     if not any(x.name == d.name and x.data == d.data
                                for x in defaults):
                         defaults.append(d)
-            if store.template:
+        if store.template:
+            continue
+        # Reference model: entries that are a next-distance target
+        # are history; named non-target entries are heads.  Follow
+        # each head's chain (head, then data-only newer versions)
+        # and merge chains of the same name+GUID in offset order.
+        targets = {e.offset + e.next_dist for e in store.entries
+                   if e.next_dist not in (0, 0xFFFFFF)}
+        by_offset = {e.offset: e for e in store.entries}
+        for entry in store.entries:
+            if entry.offset in targets or not entry.name:
                 continue
+            chain = [entry]
+            seen = {entry.offset}
+            cur = entry
+            while cur.next_dist not in (0, 0xFFFFFF):
+                nxt = by_offset.get(cur.offset + cur.next_dist)
+                if nxt is None or nxt.offset in seen:
+                    break
+                chain.append(nxt)
+                seen.add(nxt.offset)
+                cur = nxt
             key = (entry.name, entry.guid)
             var = by_key.setdefault(
                 key, Variable(name=entry.name, guid=entry.guid))
-            var.versions.append(entry)
+            var.versions.extend(chain)
     # Variables that exist only as defaults (fresh / reset store):
     # list them from the template so IFR checks still run.
     live_names = {v.name for v in by_key.values()}
@@ -447,7 +485,10 @@ def analyze_nvram(data: bytes, free_warn_bytes: int = 8192,
         try:
             import hidden_settings as hset
             ifr_items = hset.detect_hidden_settings(data).items
-        except Exception:  # noqa: BLE001 - report as unknown below
+        except Exception as exc:  # noqa: BLE001 - report, don't guess
+            findings.append(Finding(
+                SEV_UNKNOWN, "IFR定義を取得できない",
+                f"{type(exc).__name__}: {exc}（照合は未確認）"))
             ifr_items = []
     _ifr_cross_check(result, ifr_items, default_by_name)
     return result
