@@ -135,7 +135,7 @@ class HiddenMixin:
     def _on_center_tab_changed(self, index: int) -> None:
         # The synthesis workflow header is irrelevant on the
         # hidden-settings tab; hiding it gives the table room.
-        show = index != 3
+        show = index not in (3, 4)
         for widget in self._synth_header:
             if widget is self.build_reason and self.analysis is None:
                 widget.setVisible(False)

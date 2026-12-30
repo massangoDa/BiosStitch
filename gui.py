@@ -40,9 +40,11 @@ from gui_widgets import (PreviewJob, RegionMap, STATES,
 from gui_preview import PreviewMixin
 from gui_inspector import InspectorMixin
 from gui_hidden import HiddenMixin
+from gui_nvram import NvramMixin
 
 
-class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
+class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin,
+                 NvramMixin, QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("BiosStitch — BIOS診断・比較・合成")
@@ -86,6 +88,7 @@ class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
         self.diagnosis: dg.Diagnosis | None = None
         self.hidden_result: hset.HiddenSettingsResult | None = None
         self.hidden_prepared: hset.PreparedChange | None = None
+        self.nvram_result = None
         self.worker: Worker | None = None
         self.tools_worker: Worker | None = None
         self.extracted_candidates: list[Path] = []
@@ -563,6 +566,7 @@ class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
             "行を選ぶと右に詳細が出ます。1回の適用は1項目、"
             "別ファイルとして保存します。"))
         self.center_tabs.addTab(hidden_tab, "隠し設定")
+        self.center_tabs.addTab(self._build_nvram_tab(), "NVRAM")
 
         self.center_tabs.setTabEnabled(1, False)
         self.center_tabs.setTabEnabled(2, False)
@@ -778,6 +782,11 @@ class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
                 3, f"隠し設定（{len(self.hidden_result.items)}件）")
         else:
             self.center_tabs.setTabText(3, "隠し設定")
+        if getattr(self, "nvram_result", None) is not None:
+            self.center_tabs.setTabText(
+                4, f"NVRAM（{len(self.nvram_result.variables)}件）")
+        else:
+            self.center_tabs.setTabText(4, "NVRAM")
 
     def _path_field(self, layout, label, tooltip) -> QLineEdit:
         name = QLabel(label)
@@ -1170,9 +1179,14 @@ class MainWindow(PreviewMixin, InspectorMixin, HiddenMixin, QMainWindow):
         self.prot_table.setRowCount(0)
         self.hidden_result = None
         self.hidden_prepared = None
+        self.nvram_result = None
         if hasattr(self, "hidden_table"):
             self.hidden_table.setRowCount(0)
             self.hidden_status.setText("未検出")
+        if hasattr(self, "nvram_table"):
+            self.nvram_table.setRowCount(0)
+            self.nvram_status.setText("未解析")
+            self.nvram_detail.clear()
         self.center_tabs.setTabEnabled(1, False)
         self.center_tabs.setTabEnabled(2, False)
         self.center_tabs.setCurrentIndex(0)
